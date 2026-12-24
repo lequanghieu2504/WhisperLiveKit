@@ -45,8 +45,11 @@
 
 - **Secret dùng chung:** `PACE_GPU_SHARED_SECRET` (biến môi trường hoặc `--pace-shared-secret`). Khi bật `--pace-dev-no-auth`, xác thực token được bỏ qua cho phát triển cục bộ (không dùng trong production).
 - **Xác thực `gpuToken` (từ `PACE-BE` → `wlk-engine`):**
-  - Token mang payload JSON (mã hoá base64url + chữ ký HMAC-SHA256 hex/base64url) gồm tối thiểu: `exp` (Unix timestamp hết hạn), `scope` (quyền truy cập REST/WS PACE), và tùy chọn `session_id` (nếu ràng buộc theo phiên).
-  - Kiểm tra chữ ký bằng `hmac.compare_digest`, kiểm tra chưa hết hạn `exp`, đúng `scope`, và khớp `session_id` nếu token có gắn `session_id`.
+  - Hỗ trợ đồng thời **2 định dạng** token để tương thích gọn với `PACE-BE` (.NET 9):
+    1. **HS256 JWT chuẩn** (`header.payload.sig`, `alg="HS256"`, chữ ký base64url HMAC-SHA256).
+    2. **Compact 2-part HMAC token** (`<b64url(claims_json)>.<sig>`, chữ ký HMAC-SHA256 dạng 64-char hex hoặc base64url).
+  - Payload gồm tối thiểu: `exp` (Unix timestamp hết hạn), `scope` (chuỗi phân tách khoảng trắng, mảng chuỗi hoặc `"*"`), và tùy chọn `session_id` / `sub`.
+  - Kiểm tra chữ ký bằng `hmac.compare_digest`, kiểm tra chưa hết hạn (`now < exp`), đúng `scope`, và khớp `session_id` nếu token có gắn `session_id`.
 - **Ký kết quả `turn_final` (`wlk-engine` → `PACE-BE`):**
   - `sign_turn_final(payload, secret)` serialize `payload` theo **canonical JSON**: `json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
   - Tính `HMAC-SHA256(secret, canonical_json).hexdigest()` và gắn vào trường `"signature"` ở mức top-level của bản tin `turn_final` để `PACE-BE` kiểm chứng tính toàn vẹn.
@@ -122,8 +125,8 @@
 | Chặng | Tên chặng | Phạm vi & Module chính | Trạng thái |
 |---|---|---|---|
 | **Chặng 0** | Setup Fork, Môi trường Test & Tài liệu Theo dõi | Đổi remote `upstream` (`no_push`) / `origin` fork, nhánh `feat/improve` từ `main`; cài `pytest`, `pytest-asyncio`, `httpx` vào `.venv`; cập nhật `pyproject.toml`; tạo `whisperlivekit/pace/__init__.py` & `docs/pace-improve.md`; đo baseline `ruff` & `pytest` | **Hoàn tất** |
-| **Chặng 1** | Config, Auth, Schemas, Session Store & Multi-Embedding Enrollment | `config.py`, `parse_args.py` (`--pace*`); `auth.py` (HMAC-SHA256 `gpuToken` + canonical `sign_turn_final`); `schemas.py`; `voiceprint.py` (`-20 dBFS`, WeSpeaker ONNX + `FakeSpeakerEmbedder`, Silero VAD enrollment QC `>= 3s`, `similar_pairs > 0.72`, EMA gating); `session_store.py` (thread-safe + TTL) | Tiếp theo |
-| **Chặng 2** | WebSocket Turn-Based & Live Pass 1 Streaming | `live_turn.py` (`TurnState`, PCM buffer, 10fps `visual_telemetry`, `SessionASRProxy` <=1000 chars, live voiceprint 1.5s + lip boost -> `live_update`); `router.py` (REST CRUD + `/enroll` WAV/WebM/PCM + WS đa lượt `start_turn`/`end_turn`/`cancel_turn`); `basic_server.py` (`pace_router`, `expose_headers=["X-Audio-Format"]`) | Chưa triển khai |
+| **Chặng 1** | Config, Auth, Schemas, Session Store & Multi-Embedding Enrollment | `config.py`, `parse_args.py` (`--pace*`); `auth.py` (HMAC-SHA256 `gpuToken` + canonical `sign_turn_final`); `schemas.py`; `voiceprint.py` (`-20 dBFS`, WeSpeaker ONNX + `FakeSpeakerEmbedder`, Silero VAD enrollment QC `>= 3s`, `similar_pairs > 0.72`, EMA gating); `session_store.py` (thread-safe + TTL) | **Hoàn tất** |
+| **Chặng 2** | WebSocket Turn-Based & Live Pass 1 Streaming | `live_turn.py` (`TurnState`, PCM buffer, 10fps `visual_telemetry`, `SessionASRProxy` <=1000 chars, live voiceprint 1.5s + lip boost -> `live_update`); `router.py` (REST CRUD + `/enroll` WAV/WebM/PCM + WS đa lượt `start_turn`/`end_turn`/`cancel_turn`); `basic_server.py` (`pace_router`, `expose_headers=["X-Audio-Format"]`) | Tiếp theo |
 | **Chặng 3** | Pass 2 Chốt Lượt — Full-Turn ASR, Segmentation & Audio-Visual Late Fusion | `segmentation.py` (`PyannoteSegmenter` + `SileroChangePointSegmenter` fallback); `av_fusion.py` (`±150ms`, `0.80`/`0.45`/`1.0`, `overlap`, `external_noise`); `turn_refiner.py` (song song `faster-whisper` `beam_size=5` `word_timestamps=True` + segmenter + AV fusion + sentence smoothing + EMA + `student_metrics` cơ bản + `silent_students` + signed `turn_final`); smoke test model thật | Chưa triển khai |
 | **Chặng 4** | Mở rộng `student_metrics` & Phân tích Lưu loát / Hành vi | Mở rộng `student_metrics`: phân tích độ lưu loát (fluency), tốc độ nói (WPM / syllables-per-sec), tỷ lệ ngắt nghỉ & ngập ngừng (pause/hesitation ratio, filler/gap distribution) và chỉ số hành vi chi tiết từ `visual_telemetry` (`gaze_forward` ratio, `lip_modulation` engagement, turn-taking balance) | Chưa triển khai |
 | **Chặng 5** | Tích hợp TTS, Tối ưu GPU/Production & E2E với `PACE-BE` / `PACE-FE` | Tích hợp TTS sidecar (`--pace-tts-url`, header `X-Audio-Format`), tối ưu GPU/production (CUDA ONNXRuntime & CTranslate2 float16, memory/concurrency tuning, Docker/containerization) & kiểm thử E2E thực tế với `PACE-BE` (.NET 9) và `PACE-FE` (Next.js 14) | Chưa triển khai |
@@ -153,7 +156,7 @@
 #### Danh sách commit
 - `22e14b3` — *(Baseline từ `main`)* `Merge pull request #514 from marcelfromdeployhouse/feat/cohere-transcribe-2`
 - `fb12bd9` — `chore(pace): setup M0 package skeleton, test deps, and tracking doc` (`pyproject.toml`, `whisperlivekit/pace/__init__.py`, `docs/pace-improve.md`)
-- *(Follow-up doc commit ngay sau `fb12bd9`: `docs(pace): record M0 setup commit SHA in tracking log`)*
+- `efedc06` — `docs(pace): record M0 setup commit SHA in tracking log` (`docs/pace-improve.md`)
 
 #### Mục complete
 - [x] `git remote -v` hiển thị `upstream` (`QuentinFuxa/WhisperLiveKit.git`, push=`no_push`) và `origin` (`lequanghieu2504/WhisperLiveKit.git`).
@@ -225,25 +228,66 @@
 ### Chặng 1 — Config, Auth, Schemas, Session Store & Multi-Embedding Enrollment
 
 #### Đã làm gì
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+1. **Mở rộng cấu hình & CLI (`whisperlivekit/config.py`, `whisperlivekit/parse_args.py`):**
+   - Bổ sung `PACE_SEGMENTATION_BACKENDS = ("auto", "pyannote", "silero")` và nối 8 trường `pace*` (`pace`, `pace_dev_no_auth`, `pace_shared_secret`, `pace_embedding_model`, `pace_segmentation_backend`, `pace_tts_url`, `pace_session_ttl_seconds`, `pace_asr_model_size`) vào **cuối** `WhisperLiveKitConfig` (sau `max_sessions_per_client`) để bảo toàn thứ tự positional dataclass construction.
+   - Đặt validation của `pace_segmentation_backend` và `pace_session_ttl_seconds` (`int`, không nhận `bool`, `>= 1`) **trước** nhánh `if self.backend == "cohere":` trong `__post_init__` vì nhánh `else: return` phía dưới sẽ thoát sớm với các backend mặc định.
+   - Thêm nhóm `PACE defense integration` trong `parse_args.py` với đầy đủ các cờ `--pace*` (kể cả `--pace-session-ttl` ánh xạ vào `dest="pace_session_ttl_seconds"`).
+2. **Xác thực 2 chiều (`whisperlivekit/pace/auth.py`):**
+   - Triển khai `AuthError`, `TokenClaims`, `resolve_shared_secret()` (ưu tiên tham số tường minh rồi fallback `PACE_GPU_SHARED_SECRET`), `canonical_json()`, `sign_turn_final()`, `issue_gpu_token()`, và `verify_gpu_token()`.
+   - Hỗ trợ cả **HS256 JWT** (`header.payload.sig`) lẫn **Compact 2-part token** (`payload.sig` hex/base64url), kiểm tra chữ ký qua `hmac.compare_digest`, `exp`, `scope` (string/list/`*`), `session_id`, và hành vi `--pace-dev-no-auth` (bypass khi thiếu token hoặc thiếu secret, vẫn kiểm tra chặt nếu cả token và secret đều được truyền).
+3. **Hợp đồng dữ liệu Pydantic v2 (`whisperlivekit/pace/schemas.py`):**
+   - Định nghĩa đầy đủ REST models (`StudentInput`, `CreateSessionRequest`, `StudentStatusResponse`, `SessionResponse`, `SimilarPair`, `EnrollResponse`), WS inbound (`StartTurnMessage`, `FaceTelemetry`, `VisualTelemetryMessage`, `EndTurnMessage`, `CancelTurnMessage`), WS outbound (`LiveUpdateMessage`), và chuẩn `turn_final` chính xác (`WordTimestamp`, `TurnUtterance`, `StudentMetrics` với `extra="allow"`, `ExternalNoiseSegment`, `TurnFinalPayload`, `TurnFinalMessage`).
+4. **Voiceprint, Enrollment QC & EMA (`whisperlivekit/pace/voiceprint.py`):**
+   - Triển khai `rms_normalize(..., target_dbfs=-20.0)` an toàn trước silence/`NaN`/`Inf`, `cosine_similarity`, `l2_normalize`, `SpeakerEmbedder` Protocol.
+   - Triển khai `WeSpeakerOnnxEmbedder` (lazy ONNX Runtime session, lọc provider theo `ort.get_available_providers()`, tự resolve cả `onnx/model.onnx` lẫn `voxceleb_resnet34_LM.onnx`, đọc động tên tensor input/output, 80-dim Kaldi FBank `hamming` + utterance CMVN + L2-norm) và `FakeSpeakerEmbedder` (trực giao phổ 0..2.25 kHz xác định phục vụ test offline).
+   - Triển khai `extract_speech_segments()` dùng Silero VAD ONNX đóng gói sẵn trong repo (padding bội 512 và đóng đoạn còn mở tại EOF), `decode_audio_to_16k_mono()` (WAV/FLAC/OGG/WebM/PCM s16le), `enroll_student()` (kiểm tra speech `>= 3.0s`, RMS `>= -45 dBFS`, SNR `>= 5 dB`, `quality_warnings`, cửa sổ 3.0s / hop 1.5s + tail coverage, `similar_pairs` khi cosine `> 0.72`), và `maybe_adapt_ema()` (4 cổng: `duration_s >= 2.5`, `not is_overlap`, `best_score >= 0.75`, `margin >= 0.15`).
+5. **Quản lý phiên thread-safe (`whisperlivekit/pace/session_store.py`):**
+   - Triển khai `SessionStore` (`threading.RLock`, `DefenseSession`, `StudentProfile`) với `ttl_seconds` có thể cấu hình, sliding refresh trên `get_session(..., touch=True)`, lazy + explicit `purge_expired()`, và injectable `clock` phục vụ kiểm thử TTL tức thời không cần `sleep`.
+6. **Unit tests offline (`tests/pace/`):**
+   - Tạo 5 bộ test: `test_config.py`, `test_auth.py`, `test_schemas.py`, `test_voiceprint.py`, `test_session_store.py` (28 test cases) và export tiện ích trong `whisperlivekit/pace/__init__.py`.
 
 #### Danh sách commit
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+- `9671af2` — `feat(pace): add PACE configuration fields and CLI flags` (`whisperlivekit/config.py`, `whisperlivekit/parse_args.py`, `tests/pace/__init__.py`, `tests/pace/test_config.py`)
+- `0ff4187` — `feat(pace): implement two-way HMAC auth and Pydantic REST/WS schemas` (`whisperlivekit/pace/auth.py`, `whisperlivekit/pace/schemas.py`, `tests/pace/test_auth.py`, `tests/pace/test_schemas.py`)
+- `507efa3` — `feat(pace): implement WeSpeaker voiceprint enrollment, Silero VAD QC, and TTL session store` (`whisperlivekit/pace/__init__.py`, `whisperlivekit/pace/voiceprint.py`, `whisperlivekit/pace/session_store.py`, `tests/pace/test_voiceprint.py`, `tests/pace/test_session_store.py`)
+- *(Follow-up doc commit ngay sau `507efa3`: `docs(pace): record M1 implementation, commits, and test results`)*
 
 #### Mục complete
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+- [x] `config.py` & `parse_args.py` mở rộng đầy đủ cờ `--pace*` tương thích ngược 100%, validation chạy với mọi `backend`.
+- [x] `auth.py` xác thực `gpuToken` (cả HS256 JWT và compact 2-part hex/base64url), `--pace-dev-no-auth`, và ký `turn_final` canonical JSON.
+- [x] `schemas.py` khớp chính xác contract `turn_final` và cho phép `StudentMetrics` mở rộng ở Chặng 4 (`extra="allow"`).
+- [x] `voiceprint.py` hoàn chỉnh `rms_normalize`, `WeSpeakerOnnxEmbedder`, `FakeSpeakerEmbedder`, Silero VAD offline, `decode_audio_to_16k_mono`, `enroll_student` (`similar_pairs > 0.72`), và `maybe_adapt_ema`.
+- [x] `session_store.py` thread-safe kèm TTL & kiểm thử đa luồng.
+- [x] 28/28 unit tests trong `tests/pace/`, 60/60 tests không hồi quy (`test_server.py`, `test_session_context.py`, `test_session_limits.py`), và `ruff check` đều pass sạch.
 
 #### Mục fail / chưa làm
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+- Chưa tải/chạy model WeSpeaker ONNX thật từ HuggingFace trong Chặng 1 (dự kiến thực hiện ở smoke test model thật Chặng 3/M4 theo lộ trình; tensor I/O & FBank đã được xác minh trực tiếp qua file ONNX inspector trong khảo sát trước khi code và unit test mock).
+- `basic_server.py`, `live_turn.py`, `router.py` thuộc phạm vi Chặng 2 (chưa chạm trong Chặng 1).
 
 #### Phát hiện & Cải tiến tiềm năng
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+1. **Nhánh thoát sớm `else: return` tại `whisperlivekit/config.py` (trước đây dòng 334):**
+   - Bất kỳ logic kiểm tra nào đặt sau khối `if self.backend == "cohere" ... elif self.backend == "funasr" ... else: return` sẽ bị bỏ qua với mọi backend mặc định (`auto`, `faster-whisper`, v.v.). Đã đặt PACE validation trước khối này và thêm test parametrize qua nhiều backend.
+2. **Khác biệt schema giữa hai repo WeSpeaker ONNX công khai:**
+   - `onnx-community/wespeaker-voxceleb-resnet34-LM` đặt file ở `onnx/model.onnx` với tensor `input_features` → `last_hidden_state`, trong khi `Wespeaker/wespeaker-voxceleb-resnet34-LM` đặt ở `voxceleb_resnet34_LM.onnx` với `feats` → `embs`; cả hai đều xuất embedding **chưa L2-normalize** (norm `~1.0626`) và yêu cầu **external utterance-level CMVN** trên 80-dim Kaldi FBank (`window_type="hamming"`, waveform scale `32768.0`). `WeSpeakerOnnxEmbedder` tự động xử lý cả hai biến thể.
+3. **`FixedVADIterator` không tự đóng đoạn thoại tại EOF và bỏ qua đuôi `< 512` mẫu:**
+   - `extract_speech_segments()` padding phần đuôi thành bội của `512` mẫu và chủ động đóng đoạn khi `vad.triggered` còn mở ở cuối buffer để không mất đoạn nói ở cuối clip enrollment.
+4. **Sai số dấu phẩy động IEEE-754 tại biên `margin >= 0.15` trong `maybe_adapt_ema()`:**
+   - Phép trừ `0.95 - 0.80` trong float64 cho kết quả `0.1499999999999999 < 0.15`. Đã thêm dung sai `1e-9` (`margin + 1e-9 >= 0.15`) để ranh giới `0.15` chính xác về mặt toán học trong khi vẫn từ chối `0.149`.
 
 #### Mục cần thêm context
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+- Không có vướng mắc chặn Chặng 2. Các điểm đối chiếu ở Chặng 4–5 (danh sách chỉ số `student_metrics` mở rộng và endpoint TTS sidecar) tiếp tục giữ nguyên theo Chặng 0.
 
 #### Kết quả kiểm thử / đo đạc thực tế
-[Chưa triển khai — sẽ cập nhật sau Chặng 1]
+```text
+$ .venv/bin/ruff check whisperlivekit tests
+All checks passed!
+
+$ .venv/bin/pytest -v tests/pace/
+======================== 28 passed, 1 warning in 3.22s =========================
+
+$ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/test_session_limits.py
+60 passed, 1 warning in 8.13s
+```
 
 ---
 
