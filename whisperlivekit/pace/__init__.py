@@ -9,12 +9,24 @@ from whisperlivekit.pace.auth import (
     sign_turn_final,
     verify_gpu_token,
 )
+from whisperlivekit.pace.av_fusion import (
+    AudioVisualFusion,
+    FusedSegment,
+    FusionResult,
+)
 from whisperlivekit.pace.live_turn import (
     TurnPhase,
     TurnState,
     build_turn_prompt,
 )
 from whisperlivekit.pace.router import pace_router
+from whisperlivekit.pace.segmentation import (
+    AudioSegment,
+    PyannoteSegmenter,
+    SileroChangePointSegmenter,
+    TurnSegmenter,
+    create_segmenter,
+)
 from whisperlivekit.pace.session_store import (
     DefenseSession,
     SessionAlreadyExistsError,
@@ -23,6 +35,7 @@ from whisperlivekit.pace.session_store import (
     StudentNotFoundError,
     StudentProfile,
 )
+from whisperlivekit.pace.turn_refiner import TurnRefiner
 from whisperlivekit.pace.voiceprint import (
     EnrollmentError,
     EnrollmentResult,
@@ -38,24 +51,33 @@ from whisperlivekit.pace.voiceprint import (
 )
 
 __all__ = [
+    "AudioSegment",
+    "AudioVisualFusion",
     "AuthError",
     "DefenseSession",
     "EnrollmentError",
     "EnrollmentResult",
     "FakeSpeakerEmbedder",
+    "FusedSegment",
+    "FusionResult",
+    "PyannoteSegmenter",
     "SessionAlreadyExistsError",
     "SessionNotFoundError",
     "SessionStore",
+    "SileroChangePointSegmenter",
     "SpeakerEmbedder",
     "StudentNotFoundError",
     "StudentProfile",
     "TokenClaims",
     "TurnPhase",
+    "TurnRefiner",
+    "TurnSegmenter",
     "TurnState",
     "WeSpeakerOnnxEmbedder",
     "build_turn_prompt",
     "canonical_json",
     "cosine_similarity",
+    "create_segmenter",
     "decode_audio_to_16k_mono",
     "enroll_student",
     "extract_speech_segments",

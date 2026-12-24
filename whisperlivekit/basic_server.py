@@ -78,6 +78,20 @@ async def lifespan(app: FastAPI):
     # server here rather than fail each connection as it opens the log.
     validate_event_log_path(getattr(app.state.config, "event_log", None))
     app.state.transcription_engine = TranscriptionEngine(config=app.state.config)
+    if getattr(app.state.config, "pace", False):
+        from whisperlivekit.pace.turn_refiner import TurnRefiner
+        from whisperlivekit.pace.voiceprint import WeSpeakerOnnxEmbedder
+
+        if getattr(app.state, "pace_embedder", None) is None:
+            app.state.pace_embedder = WeSpeakerOnnxEmbedder(
+                model_id_or_path=app.state.config.pace_embedding_model
+            )
+        if getattr(app.state, "pace_turn_refiner", None) is None:
+            app.state.pace_turn_refiner = TurnRefiner(
+                config=app.state.config,
+                transcription_engine=app.state.transcription_engine,
+                embedder=app.state.pace_embedder,
+            )
     wyoming = None
     if getattr(app.state.config, "wyoming_uri", None):
         from whisperlivekit.wyoming_server import WyomingServer

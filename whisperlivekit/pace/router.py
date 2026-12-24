@@ -34,6 +34,7 @@ from whisperlivekit.pace.session_store import (
     SessionStore,
     StudentNotFoundError,
 )
+from whisperlivekit.pace.turn_refiner import TurnRefiner
 from whisperlivekit.pace.voiceprint import (
     EnrollmentError,
     SpeakerEmbedder,
@@ -118,9 +119,23 @@ def _get_transcription_engine(connection: Request | WebSocket) -> Optional[Any]:
     return getattr(state, "transcription_engine", None) if state is not None else None
 
 
-def _get_turn_refiner(connection: Request | WebSocket) -> Optional[Any]:
+def _get_turn_refiner(
+    connection: Request | WebSocket,
+    cfg: Optional[WhisperLiveKitConfig] = None,
+) -> TurnRefiner:
     state = getattr(getattr(connection, "app", None), "state", None)
-    return getattr(state, "pace_turn_refiner", None) if state is not None else None
+    refiner = getattr(state, "pace_turn_refiner", None) if state is not None else None
+    if refiner is not None:
+        return refiner
+    resolved_cfg = cfg or _get_config(connection)
+    refiner = TurnRefiner(
+        config=resolved_cfg,
+        transcription_engine=_get_transcription_engine(connection),
+        embedder=_get_embedder(connection, resolved_cfg),
+    )
+    if state is not None:
+        state.pace_turn_refiner = refiner
+    return refiner
 
 
 def _extract_bearer_token(request: Request) -> Optional[str]:
@@ -445,7 +460,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
 
     embedder = _get_embedder(websocket, cfg)
     transcription_engine = _get_transcription_engine(websocket)
-    refiner = _get_turn_refiner(websocket)
+    refiner = _get_turn_refiner(websocket, cfg)
 
     await websocket.accept()
     active_turn: Optional[TurnState] = None
@@ -576,7 +591,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     session = store.get_session(session_id, touch=True)
                 except SessionNotFoundError:
                     pass
-                refiner = _get_turn_refiner(websocket) or refiner
+                refiner = _get_turn_refiner(websocket, cfg) or refiner
                 turn_final = await active_turn.end_turn(
                     session,
                     refiner=refiner,

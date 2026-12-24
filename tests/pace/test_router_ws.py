@@ -393,3 +393,131 @@ def test_ws_start_turn_language_precedence_and_validation_error():
         assert m2["type"] == "turn_final"
 
     assert [lang for lang, _ in fw_asr.calls] == ["fr", "vi"]
+
+
+def test_ws_pass2_turn_refiner_auto_wiring_and_turn_final():
+    cfg = WhisperLiveKitConfig(
+        pace=True,
+        pace_shared_secret="ws-pass2-secret",
+        backend="faster-whisper",
+        backend_policy="localagreement",
+        lan="en",
+        model_size="base",
+        transcription=False,
+        vac=False,
+    )
+    app = create_app(cfg)
+    embedder = FakeSpeakerEmbedder(dim=256, seed=55)
+    app.state.pace_embedder = embedder
+
+    class WhisperModel:
+        def __init__(self) -> None:
+            self.transcribe_calls = []
+
+        def transcribe(self, audio, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            return (
+                iter(
+                    [
+                        SimpleNamespace(
+                            start=0.0,
+                            end=1.8,
+                            text="Paxos guarantees safety.",
+                            no_speech_prob=0.05,
+                            words=[
+                                SimpleNamespace(word=" Paxos", start=0.05, end=0.5, probability=0.95),
+                                SimpleNamespace(word=" guarantees", start=0.5, end=1.1, probability=0.93),
+                                SimpleNamespace(word=" safety.", start=1.1, end=1.75, probability=0.96),
+                            ],
+                        )
+                    ]
+                ),
+                SimpleNamespace(language="en"),
+            )
+
+    class FasterWhisperASR:
+        def __init__(self) -> None:
+            self.backend_choice = "faster-whisper"
+            self.sep = ""
+            self.original_language = "en"
+            self.tokenizer = None
+            self.confidence_validation = False
+            self.buffer_trimming = "segment"
+            self.buffer_trimming_sec = 15.0
+            self.model = WhisperModel()
+
+        def transcribe(self, audio: np.ndarray, init_prompt: str = ""):
+            return {"len": int(audio.size)}
+
+        def ts_words(self, res):
+            return []
+
+        def segments_end_ts(self, res):
+            return []
+
+    fw_asr = FasterWhisperASR()
+    app.state.transcription_engine = SimpleNamespace(args=cfg, asr=fw_asr)
+    assert app.state.pace_turn_refiner is None  # Will be lazily auto-wired by router
+
+    store = app.state.pace_session_store
+    store.create_session(
+        session_id="pass2-sess",
+        students=[
+            {"student_id": "s1", "student_name": "Alice"},
+            {"student_id": "s2", "student_name": "Bob"},
+        ],
+        domain_terms=["Paxos"],
+        language="en",
+    )
+    alice_sig = _make_voiced_signal(3.5, f0_hz=125.0, formants_hz=(460.0, 1250.0))
+    res_a = enroll_student("s1", alice_sig, embedder, vad_fn=lambda a: [(0, a.size)])
+    store.update_student_enrollment(
+        "pass2-sess", "s1", res_a.centroid, res_a.embeddings_count, res_a.speech_duration_s
+    )
+
+    token = issue_gpu_token("ws-pass2-secret", scope="pace:session", session_id="pass2-sess")
+    client = TestClient(app)
+
+    turn_pcm = _float_to_s16le(_make_voiced_signal(1.8, f0_hz=125.0, formants_hz=(460.0, 1250.0)))
+    with client.websocket_connect(f"/api/v1/pace/sessions/pass2-sess/ws?token={token}") as ws:
+        ws.send_json(
+            {
+                "type": "start_turn",
+                "turn_id": "p2-turn",
+                "question": "Explain Paxos safety",
+                "language": "en",
+            }
+        )
+        ws.send_json(
+            {
+                "type": "visual_telemetry",
+                "t_ms": 600,
+                "faces": [
+                    {"student_id": "s1", "face_visible": True, "lip_modulation": 2.3, "gaze_forward": True},
+                    {"student_id": "s2", "face_visible": True, "lip_modulation": 0.0, "gaze_forward": True},
+                ],
+            }
+        )
+        ws.send_bytes(turn_pcm)
+        ws.send_json({"type": "end_turn", "turn_id": "p2-turn"})
+
+        final = ws.receive_json()
+        while final["type"] == "live_update":
+            final = ws.receive_json()
+
+    assert app.state.pace_turn_refiner is not None
+    assert final["type"] == "turn_final"
+    payload = final["payload"]
+    assert payload["pass2_latency_ms"] > 0.0
+    assert payload["silent_students"] == ["s2"]
+    assert len(payload["utterances"]) == 1
+    utt = payload["utterances"][0]
+    assert utt["student_id"] == "s1"
+    assert utt["text"] == "Paxos guarantees safety."
+    assert len(utt["words"]) == 3
+    assert payload["student_metrics"]["s1"]["word_count"] == 3
+    assert payload["student_metrics"]["s1"]["utterance_count"] == 1
+    assert final["signature"] == sign_turn_final(payload, secret="ws-pass2-secret")
+    assert len(fw_asr.model.transcribe_calls) == 1
+    assert fw_asr.model.transcribe_calls[0]["beam_size"] == 5
+    assert fw_asr.model.transcribe_calls[0]["word_timestamps"] is True
