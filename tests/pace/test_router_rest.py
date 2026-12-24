@@ -217,6 +217,35 @@ def test_rest_auth_enforcement_and_dev_no_auth():
         == 401
     )
 
+    # Session-bound token MUST NOT create an unbound (session_id=None) session -> 401
+    bound_token = issue_gpu_token("secret-auth", scope="pace:session", session_id="bound-1", fmt="jwt")
+    unbound_resp = client.post(
+        "/api/v1/pace/sessions",
+        headers={"Authorization": f"Bearer {bound_token}"},
+        json={"session_id": None, "students": []},
+    )
+    assert unbound_resp.status_code == 401
+    assert "bound" in unbound_resp.json()["detail"].lower()
+
+    # Whitespace-only session_id -> 400 (even with session-bound or unbound token)
+    assert (
+        client.post(
+            "/api/v1/pace/sessions",
+            headers={"Authorization": f"Bearer {bound_token}"},
+            json={"session_id": "   ", "students": []},
+        ).status_code
+        == 400
+    )
+
+    # Padded matching session_id -> normalized/stripped and allowed (201)
+    padded_ok = client.post(
+        "/api/v1/pace/sessions",
+        headers={"Authorization": f"Bearer {bound_token}"},
+        json={"session_id": "  bound-1  ", "students": []},
+    )
+    assert padded_ok.status_code == 201
+    assert padded_ok.json()["session_id"] == "bound-1"
+
     # Valid compact 2-part token with matching session_id -> 201
     valid_compact = issue_gpu_token("secret-auth", scope="pace:session", session_id="s-auth", fmt="compact")
     assert (

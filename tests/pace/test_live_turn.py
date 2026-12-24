@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -149,6 +150,18 @@ def test_build_turn_prompt_budgets_and_sanitizes():
     assert len(tight) <= 120
     assert normalize_session_context(tight) == tight
 
+    tiny2 = build_turn_prompt(huge_terms, huge_question, huge_extra, max_chars=2)
+    assert tiny2 is not None
+    assert 1 <= len(tiny2) <= 2
+    assert normalize_session_context(tiny2) == tiny2
+
+    tiny1 = build_turn_prompt(huge_terms, huge_question, huge_extra, max_chars=1)
+    assert tiny1 is not None
+    assert len(tiny1) == 1
+    assert normalize_session_context(tiny1) == tiny1
+
+    assert build_turn_prompt(huge_terms, huge_question, huge_extra, max_chars=0) is None
+
 
 def test_turn_state_pcm_odd_byte_boundary_and_cap():
     turn = TurnState("sess-1", max_pcm_bytes=16)
@@ -170,6 +183,79 @@ def test_turn_state_pcm_odd_byte_boundary_and_cap():
     # Exceeding max_pcm_bytes raises ValueError cleanly
     with pytest.raises(ValueError, match="maximum size"):
         turn.append_pcm(b"\x00" * 10)
+
+
+def test_turn_state_append_pcm_atomic_pending_odd_byte_on_overflow():
+    turn = TurnState("sess-atomic", max_pcm_bytes=100)
+    first = np.array([100, -200, 300, -400, 500], dtype=np.int16)
+    turn.append_pcm(first.tobytes())  # 10 bytes
+
+    # Odd-length chunk exceeding max_pcm_bytes must NOT leak _pending_odd_byte
+    with pytest.raises(ValueError, match="maximum size"):
+        turn.append_pcm(b"\x7f" * 95)
+
+    second = np.array([1111, 2222, 3333, 4444, 5555], dtype=np.int16)
+    out = turn.append_pcm(second.tobytes())
+    assert np.array_equal(out, second.astype(np.float32) / 32768.0)
+
+    expected = np.concatenate([first, second]).astype(np.float32) / 32768.0
+    assert np.array_equal(turn.full_audio_float32(), expected)
+
+    # Also verify pre-existing _pending_odd_byte is preserved intact if an overflow occurs
+    turn2 = TurnState("sess-atomic-2", max_pcm_bytes=10)
+    pair = np.array([1234, -2345], dtype=np.int16).tobytes()  # 4 bytes
+    turn2.append_pcm(pair[:3])  # 2 bytes buffered, pair[2:3] pending
+    with pytest.raises(ValueError, match="maximum size"):
+        turn2.append_pcm(b"\x55" * 11)
+    out2 = turn2.append_pcm(pair[3:])
+    assert np.array_equal(out2, np.array([-2345], dtype=np.int16).astype(np.float32) / 32768.0)
+    assert np.array_equal(
+        turn2.full_audio_float32(),
+        np.array([1234, -2345], dtype=np.int16).astype(np.float32) / 32768.0,
+    )
+
+
+def test_turn_state_concurrent_telemetry_ingest_and_lip_lookup():
+    turn = TurnState("sess-conc", max_telemetry_samples=50)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def writer() -> None:
+        try:
+            for i in range(400):
+                turn.ingest_visual_telemetry(
+                    VisualTelemetryMessage(
+                        t_ms=i * 10,
+                        faces=[
+                            FaceTelemetry(
+                                student_id="s1",
+                                face_visible=True,
+                                lip_modulation=2.5,
+                                gaze_forward=True,
+                            )
+                        ],
+                    )
+                )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                lip = turn._recent_lip_modulation("s1")
+                assert 0.0 <= lip <= 10.0
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t_w = threading.Thread(target=writer)
+    t_r = threading.Thread(target=reader)
+    t_w.start()
+    t_r.start()
+    t_w.join(timeout=5.0)
+    t_r.join(timeout=5.0)
+    assert not errors
 
 
 def test_visual_telemetry_sanitizes_non_finite_and_bounds_queue():

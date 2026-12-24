@@ -227,21 +227,29 @@ async def _read_raw_body_limited(request: Request, max_bytes: int) -> bytes:
 async def create_session(body: CreateSessionRequest, request: Request) -> SessionResponse:
     """Create a new PACE defense session with registered students and domain terms."""
     cfg = _get_config(request)
-    if body.session_id is not None and not body.session_id.strip():
-        raise HTTPException(status_code=400, detail="session_id must not be empty.")
-    _verify_http_auth(
+    normalized_sid: Optional[str] = None
+    if body.session_id is not None:
+        normalized_sid = body.session_id.strip()
+        if not normalized_sid:
+            raise HTTPException(status_code=400, detail="session_id must not be empty.")
+    claims = _verify_http_auth(
         request,
         cfg,
         required_scopes=("pace:session",),
-        session_id=body.session_id,
+        session_id=normalized_sid,
     )
+    if claims.session_id is not None and normalized_sid is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Session-bound token cannot create an unbound session",
+        )
     store = _get_session_store(request, cfg)
     try:
         session = store.create_session(
             students=body.students,
             domain_terms=body.domain_terms,
             language=body.language,
-            session_id=body.session_id,
+            session_id=normalized_sid,
             ttl_seconds=body.ttl_seconds,
         )
     except SessionAlreadyExistsError as exc:
@@ -501,26 +509,37 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     await websocket.close(code=4404, reason=str(exc))
                     return
 
-                effective_lang = start_msg.language
-                if effective_lang is None:
-                    if session.language and session.language != "auto":
-                        effective_lang = session.language
-                    elif (
-                        transcription_engine is not None
-                        and getattr(getattr(transcription_engine, "args", None), "lan", "auto") != "auto"
-                    ):
-                        effective_lang = session.language
-
-                active_turn = TurnState(
-                    session_id=session_id,
-                    turn_id=start_msg.turn_id,
-                    question=start_msg.question,
-                    extra_context=start_msg.extra_context,
-                    language=effective_lang,
-                    domain_terms=session.domain_terms,
-                    transcription_engine=transcription_engine,
-                    embedder=embedder,
+                start_lang = (
+                    start_msg.language.strip()
+                    if isinstance(start_msg.language, str) and start_msg.language.strip()
+                    else None
                 )
+                sess_lang = (
+                    session.language.strip()
+                    if isinstance(session.language, str) and session.language.strip()
+                    else None
+                )
+                if start_lang is not None:
+                    effective_lang: Optional[str] = start_lang
+                elif sess_lang is not None and sess_lang != "auto":
+                    effective_lang = sess_lang
+                else:
+                    effective_lang = None
+
+                try:
+                    active_turn = TurnState(
+                        session_id=session_id,
+                        turn_id=start_msg.turn_id,
+                        question=start_msg.question,
+                        extra_context=start_msg.extra_context,
+                        language=effective_lang,
+                        domain_terms=session.domain_terms,
+                        transcription_engine=transcription_engine,
+                        embedder=embedder,
+                    )
+                except ValueError as exc:
+                    await _send_ws_error(websocket, "validation_error", str(exc))
+                    continue
 
             elif msg_type == "visual_telemetry":
                 try:

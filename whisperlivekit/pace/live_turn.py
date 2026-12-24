@@ -177,7 +177,9 @@ def build_turn_prompt(
     n_sections = len(sections)
     avail = cap - max(0, n_sections - 1)
     if avail <= 0:
-        return None
+        fallback_text = clean_question or (", ".join(clean_terms)) or clean_extra
+        truncated = _truncate_text(fallback_text, cap) or fallback_text[:cap].strip()
+        return normalize_session_context(truncated) if truncated else None
 
     needs = [len(prefix) + len(body) for _, prefix, body in sections]
     base_targets: list[int] = []
@@ -335,6 +337,7 @@ class TurnState:
         )
 
         self._asr_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
         self.committed_tokens: list[Any] = []
         self.unstable_text: str = ""
         self._samples_since_asr: int = 0
@@ -368,19 +371,20 @@ class TurnState:
 
         combined = self._pending_odd_byte + bytes(data)
         if len(combined) % 2 == 1:
-            self._pending_odd_byte = combined[-1:]
+            next_pending = combined[-1:]
             aligned = combined[:-1]
         else:
-            self._pending_odd_byte = b""
+            next_pending = b""
             aligned = combined
-
-        if not aligned:
-            return np.zeros(0, dtype=np.float32)
 
         if len(self.pcm_buffer) + len(aligned) > self.max_pcm_bytes:
             raise ValueError(
                 f"Turn PCM buffer exceeded maximum size ({self.max_pcm_bytes} bytes)."
             )
+
+        self._pending_odd_byte = next_pending
+        if not aligned:
+            return np.zeros(0, dtype=np.float32)
 
         self.pcm_buffer.extend(aligned)
         return np.frombuffer(aligned, dtype=np.int16).astype(np.float32) / 32768.0
@@ -421,16 +425,28 @@ class TurnState:
             server_ms=server_ms,
             faces=tuple(sanitized_faces),
         )
-        self.visual_telemetry.append(sample)
+        with self._telemetry_lock:
+            self.visual_telemetry.append(sample)
         return sample
 
-    def _recent_lip_modulation(self, student_id: str, window_ms: int = LIVE_VP_TELEMETRY_WINDOW_MS) -> float:
-        if not self.visual_telemetry:
+    def _snapshot_visual_telemetry(self) -> list[VisualTelemetrySample]:
+        with self._telemetry_lock:
+            return list(self.visual_telemetry)
+
+    def _recent_lip_modulation(
+        self,
+        student_id: str,
+        window_ms: int = LIVE_VP_TELEMETRY_WINDOW_MS,
+        *,
+        samples: Optional[Sequence[VisualTelemetrySample]] = None,
+    ) -> float:
+        snapshot = list(samples) if samples is not None else self._snapshot_visual_telemetry()
+        if not snapshot:
             return 0.0
         now_ms = max(0, int((float(self._clock()) - self.started_at) * 1000.0))
         cutoff = now_ms - window_ms
         best_lip = 0.0
-        for sample in reversed(self.visual_telemetry):
+        for sample in reversed(snapshot):
             if sample.server_ms < cutoff:
                 break
             for face in sample.faces:
@@ -465,14 +481,16 @@ class TurnState:
         window: np.ndarray,
         enrolled_centroids: dict[str, np.ndarray],
         student_names: dict[str, str],
+        telemetry_snapshot: Optional[Sequence[VisualTelemetrySample]] = None,
     ) -> Optional[tuple[str, str, float]]:
         assert self.embedder is not None
         emb = self.embedder.embed(window)
+        snapshot = telemetry_snapshot if telemetry_snapshot is not None else self._snapshot_visual_telemetry()
         best_id: Optional[str] = None
         best_score = -1.0
         for sid, centroid in enrolled_centroids.items():
             audio_sim = max(0.0, cosine_similarity(emb, centroid))
-            lip = self._recent_lip_modulation(sid)
+            lip = self._recent_lip_modulation(sid, samples=snapshot)
             lip_boost = min(MAX_LIP_BOOST, 0.05 * lip) if lip > 0.0 else 0.0
             score = _finite_float(audio_sim + lip_boost, default=0.0, low=0.0, high=1.0)
             if score > best_score:
@@ -530,12 +548,14 @@ class TurnState:
                 asyncio.to_thread(self._run_asr_step, samples, self.duration_s, run_asr_iter)
             )
         if should_run_vp and vp_window is not None:
+            telemetry_snapshot = self._snapshot_visual_telemetry()
             tasks.append(
                 asyncio.to_thread(
                     self._run_voiceprint_step,
                     vp_window,
                     centroids,
                     session.student_names(),
+                    telemetry_snapshot,
                 )
             )
 
@@ -708,7 +728,8 @@ class TurnState:
         self.phase = TurnPhase.CANCELLED
         self.pcm_buffer.clear()
         self._pending_odd_byte = b""
-        self.visual_telemetry.clear()
+        with self._telemetry_lock:
+            self.visual_telemetry.clear()
         self.committed_tokens.clear()
         self.unstable_text = ""
         self.asr_processor = None

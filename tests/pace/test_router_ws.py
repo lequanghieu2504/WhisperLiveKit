@@ -256,3 +256,140 @@ def test_ws_dev_no_auth_without_token():
         assert final["type"] == "turn_final"
         assert final["signature"] == "dev-no-auth"
         assert isinstance(Transcript(0.0, 0.0, ""), Transcript)
+
+
+def test_ws_start_turn_language_precedence_and_validation_error():
+    # 1. Cohere backend with server lan='en' and sentence trimming + default session.language='auto'
+    cfg = WhisperLiveKitConfig(
+        pace=True,
+        pace_shared_secret="ws-secret",
+        backend="cohere",
+        backend_policy="localagreement",
+        lan="en",
+        buffer_trimming="sentence",
+        transcription=False,
+        vac=False,
+    )
+    app = create_app(cfg)
+    app.state.pace_embedder = FakeSpeakerEmbedder(dim=256, seed=41)
+    cohere_asr = SimpleNamespace(
+        backend_choice="cohere",
+        sep="",
+        original_language="en",
+        tokenizer=SimpleNamespace(split=lambda s: [s]),
+        confidence_validation=False,
+        buffer_trimming="sentence",
+        buffer_trimming_sec=15.0,
+        transcribe=lambda audio, init_prompt="": {"len": int(audio.size)},
+        ts_words=lambda res: (
+            [ASRToken(start=0.0, end=0.5, text=" ok", probability=0.9)] if res["len"] >= 8000 else []
+        ),
+        segments_end_ts=lambda res: [],
+    )
+    app.state.transcription_engine = SimpleNamespace(args=cfg, asr=cohere_asr)
+    store = app.state.pace_session_store
+    store.create_session(
+        session_id="cohere-sess",
+        students=[{"student_id": "s1", "student_name": "Alice"}],
+        language="auto",
+    )
+
+    token = issue_gpu_token("ws-secret", scope="pace:session", session_id="cohere-sess")
+    client = TestClient(app)
+
+    with client.websocket_connect(f"/api/v1/pace/sessions/cohere-sess/ws?token={token}") as ws:
+        # Invalid turn language returns non-fatal validation_error JSON frame without dropping WS
+        ws.send_json(
+            {
+                "type": "start_turn",
+                "turn_id": "bad-lang",
+                "question": "Hello?",
+                "language": "xx-invalid",
+            }
+        )
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["code"] == "validation_error"
+        assert "Cohere" in err["detail"]
+
+        # Explicit "auto" on cohere sentence trimming also returns validation_error cleanly
+        ws.send_json(
+            {
+                "type": "start_turn",
+                "turn_id": "auto-lang",
+                "question": "Hello?",
+                "language": "auto",
+            }
+        )
+        err_auto = ws.receive_json()
+        assert err_auto["type"] == "error"
+        assert err_auto["code"] == "validation_error"
+
+        # Omitted / whitespace-only turn language with default session.language='auto'
+        # must keep server args.lan='en' and NOT crash cohere sentence trimming
+        ws.send_json(
+            {
+                "type": "start_turn",
+                "turn_id": "ok-turn",
+                "question": "Explain consensus",
+                "language": "   ",
+            }
+        )
+        ws.send_bytes(_float_to_s16le(_make_voiced_signal(0.6)))
+        ws.send_json({"type": "end_turn", "turn_id": "ok-turn"})
+        final = ws.receive_json()
+        while final["type"] == "live_update":
+            final = ws.receive_json()
+        assert final["type"] == "turn_final"
+        assert final["payload"]["turn_id"] == "ok-turn"
+        assert "ok" in final["payload"]["utterances"][0]["text"]
+        assert final["signature"] == sign_turn_final(final["payload"], secret="ws-secret")
+
+    # 2. Faster-whisper backend with server lan='en' and session.language='auto' keeps 'en'
+    fw_app, fw_asr, _ = _make_ws_app(secret="ws-secret", dev_no_auth=False)
+    fw_app.state.pace_session_store.create_session(
+        session_id="fw-auto-sess",
+        students=[{"student_id": "s1", "student_name": "Alice"}],
+        language="auto",
+    )
+    fw_token = issue_gpu_token("ws-secret", scope="pace:session", session_id="fw-auto-sess")
+    fw_client = TestClient(fw_app)
+    with fw_client.websocket_connect(f"/api/v1/pace/sessions/fw-auto-sess/ws?token={fw_token}") as ws:
+        ws.send_json({"type": "start_turn", "turn_id": "fw-t1", "question": "Check lan", "language": ""})
+        ws.send_bytes(_float_to_s16le(_make_voiced_signal(0.6)))
+        ws.send_json({"type": "end_turn", "turn_id": "fw-t1"})
+        final_fw = ws.receive_json()
+        while final_fw["type"] == "live_update":
+            final_fw = ws.receive_json()
+        assert final_fw["type"] == "turn_final"
+    assert fw_asr.calls
+    assert all(lang == "en" for lang, _ in fw_asr.calls)
+
+    # 3. Verify explicit session.language ('fr') and stripped start_turn.language (' vi ') precedence
+    fw_asr.calls.clear()
+    fw_app.state.pace_session_store.create_session(
+        session_id="fw-prec-sess",
+        students=[{"student_id": "s1", "student_name": "Alice"}],
+        language="fr",
+    )
+    prec_token = issue_gpu_token("ws-secret", scope="pace:session", session_id="fw-prec-sess")
+    with fw_client.websocket_connect(f"/api/v1/pace/sessions/fw-prec-sess/ws?token={prec_token}") as ws:
+        ws.send_json({"type": "start_turn", "turn_id": "prec-sess", "question": "Session lang"})
+        ws.send_bytes(_float_to_s16le(_make_voiced_signal(0.6)))
+        ws.send_json({"type": "end_turn", "turn_id": "prec-sess"})
+        m1 = ws.receive_json()
+        while m1["type"] == "live_update":
+            m1 = ws.receive_json()
+        assert m1["type"] == "turn_final"
+
+        ws.send_json(
+            {"type": "start_turn", "turn_id": "prec-turn", "question": "Turn lang", "language": "  vi  "}
+        )
+        ws.send_bytes(_float_to_s16le(_make_voiced_signal(0.6)))
+        ws.send_json({"type": "end_turn", "turn_id": "prec-turn"})
+        m2 = ws.receive_json()
+        while m2["type"] == "live_update":
+            m2 = ws.receive_json()
+        assert m2["type"] == "turn_final"
+
+    assert [lang for lang, _ in fw_asr.calls] == ["fr", "vi"]
