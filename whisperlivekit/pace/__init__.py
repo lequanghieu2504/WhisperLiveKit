@@ -9,6 +9,12 @@ from whisperlivekit.pace.auth import (
     sign_turn_final,
     verify_gpu_token,
 )
+from whisperlivekit.pace.live_turn import (
+    TurnPhase,
+    TurnState,
+    build_turn_prompt,
+)
+from whisperlivekit.pace.router import pace_router
 from whisperlivekit.pace.session_store import (
     DefenseSession,
     SessionAlreadyExistsError,
@@ -44,7 +50,10 @@ __all__ = [
     "StudentNotFoundError",
     "StudentProfile",
     "TokenClaims",
+    "TurnPhase",
+    "TurnState",
     "WeSpeakerOnnxEmbedder",
+    "build_turn_prompt",
     "canonical_json",
     "cosine_similarity",
     "decode_audio_to_16k_mono",
@@ -52,6 +61,7 @@ __all__ = [
     "extract_speech_segments",
     "issue_gpu_token",
     "maybe_adapt_ema",
+    "pace_router",
     "resolve_shared_secret",
     "rms_normalize",
     "sign_turn_final",

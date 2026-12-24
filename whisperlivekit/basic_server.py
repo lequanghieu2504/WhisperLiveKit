@@ -720,9 +720,22 @@ def create_app(server_config: WhisperLiveKitConfig | None = None) -> FastAPI:
     application.add_middleware(
         CORSMiddleware,
         allow_origins=parse_cors_origins(application.state.config.cors_origins),
-        allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Audio-Format"],
     )
     application.include_router(router)
+    if application.state.config.pace:
+        from whisperlivekit.pace.router import pace_router
+        from whisperlivekit.pace.session_store import SessionStore
+
+        application.state.pace_session_store = SessionStore(
+            default_ttl_seconds=application.state.config.pace_session_ttl_seconds
+        )
+        application.state.pace_embedder = None
+        application.state.pace_turn_refiner = None
+        application.include_router(pace_router)
     return application
 
 
