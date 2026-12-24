@@ -322,18 +322,25 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
    - Thêm `expose_headers=["X-Audio-Format"]` vào `CORSMiddleware` trong `create_app()`.
    - Khi `config.pace` bật, khởi tạo `pace_session_store`, `pace_embedder=None`, `pace_turn_refiner=None` trên `application.state` và mount `pace_router`; giữ nguyên 100% các route gốc.
 4. **Kiểm thử tự động (`tests/pace/`):**
-   - Thêm 4 file test mới: `test_live_turn.py` (7 test), `test_router_rest.py` (3 test tổng hợp CRUD, auth/scope, multipart/raw PCM/OGG-Opus thật với Silero VAD ONNX), `test_router_ws.py` (3 test pre-accept denials, đa lượt `start_turn`/`cancel_turn`/`end_turn`, raw `Infinity`/`NaN` telemetry, dev-no-auth), và `test_server_regression.py` (2 test `CORSMiddleware` `X-Audio-Format`, `pace=False` vs `pace=True` `lifespan="off"`, bảo toàn `/health`, `/v1/models`, `/asr`, `/v1/listen`, `/v1/audio/transcriptions`).
+   - Thêm 4 file test mới: `test_live_turn.py`, `test_router_rest.py`, `test_router_ws.py`, và `test_server_regression.py` (tổng 62 test cases sau vòng remediation Chặng 2), phủ đầy đủ PCM odd-byte atomic cap, concurrent telemetry snapshot, auth/scope/session-bound token, multipart & raw PCM/OGG-Opus với Silero VAD ONNX thật, WS đa lượt `start_turn`/`cancel_turn`/`end_turn`, precedence ngôn ngữ, `validation_error`, và bảo toàn `/health`, `/v1/models`, `/asr`, `/v1/listen`, `/v1/audio/transcriptions`.
+5. **Khắc phục 3 lỗi & 2 điểm polish từ Adversarial Challenge & Review Chặng 2 (`bae26aa`):**
+   - **`live_turn.py` (`TurnState.append_pcm`):** tính `next_pending` và `aligned` cục bộ trước khi kiểm tra `max_pcm_bytes`, chỉ cập nhật `self._pending_odd_byte` và `self.pcm_buffer` sau khi vượt qua ngưỡng kích thước để chunk quá cỡ lẻ byte không làm lệch/hỏng PCM về sau.
+   - **`router.py` (`pace_turn_websocket` `start_turn`):** chuẩn hoá/strip `start_msg.language` (`""`/khoảng trắng → `None`), sửa thứ tự ưu tiên ngôn ngữ (`start_msg.language` → `session.language` nếu khác `"auto"` → `None` để không ghi đè `--lan` của server bằng `"auto"` khiến `cohere` sentence trimming lỗi), và bọc `TurnState(...)` trong `try ... except ValueError` để trả khung JSON `validation_error` thay vì rớt WebSocket.
+   - **`router.py` (`POST /api/v1/pace/sessions`):** chuẩn hoá/strip `body.session_id` (khoảng trắng → HTTP `400`), kiểm tra `claims.session_id` và từ chối HTTP `401` nếu `gpuToken` gắn `session_id` cố gắng tạo session không ràng buộc (`session_id=None`).
+   - **Polish (`live_turn.py`):** bổ sung fallback cắt một dòng cho `build_turn_prompt(..., max_chars <= 2)` khi có nhiều section (`max_chars >= 1`), và bảo vệ/snapshot `visual_telemetry` dưới `_telemetry_lock` trước khi đưa vào `asyncio.to_thread()` để tránh `RuntimeError: deque mutated during iteration`.
 
 #### Danh sách commit
 - `297ee48` — `feat(pace): implement Pass 1 live turn state, prompt budgeting, and telemetry sanitization` (`whisperlivekit/pace/live_turn.py`, `tests/pace/test_live_turn.py`)
 - `7a0a214` — `feat(pace): implement REST/WS router and wire PACE into basic_server` (`whisperlivekit/pace/router.py`, `whisperlivekit/pace/__init__.py`, `whisperlivekit/basic_server.py`, `tests/pace/test_router_rest.py`, `tests/pace/test_router_ws.py`, `tests/pace/test_server_regression.py`)
-- *(Doc commit ngay sau `7a0a214`: `docs(pace): update Chặng 2 review log and roadmap`)*
+- `ceb6398` — `docs(pace): update Chặng 2 review log and roadmap` (`docs/pace-improve.md`)
+- `bae26aa` — `fix(pace): harden M2 turn state, WS language handling, and session-bound auth` (`whisperlivekit/pace/live_turn.py`, `whisperlivekit/pace/router.py`, `tests/pace/test_live_turn.py`, `tests/pace/test_router_rest.py`, `tests/pace/test_router_ws.py`)
+- *(Doc commit ngay sau `bae26aa`: `docs(pace): record M2 challenger remediation commit and test results`)*
 
 #### Mục complete
-- [x] `live_turn.py` hoàn chỉnh vòng đời `TurnState`, PCM odd-byte safe buffer, `build_turn_prompt` `<= 1000` ký tự, telemetry clamping, `SessionASRProxy` isolation theo từng lượt, live voiceprint `1.5s` + `lip_modulation` boost, hook `refiner`, Pass-1 signed `turn_final`, và `cancel_turn`.
-- [x] `router.py` hoàn chỉnh REST CRUD + `/enroll` (multipart & raw body) + WS đa lượt, xác thực `gpuToken` / `--pace-dev-no-auth`, `deny_upgrade()` pre-accept, và tương thích `lifespan="off"`.
+- [x] `live_turn.py` hoàn chỉnh vòng đời `TurnState`, PCM odd-byte atomic buffer, `build_turn_prompt` `<= 1000` ký tự (kể cả `max_chars=1..2`), telemetry clamping + snapshot thread-safe, `SessionASRProxy` isolation theo từng lượt, live voiceprint `1.5s` + `lip_modulation` boost, hook `refiner`, Pass-1 signed `turn_final`, và `cancel_turn`.
+- [x] `router.py` hoàn chỉnh REST CRUD + `/enroll` (multipart & raw body) + WS đa lượt, xác thực `gpuToken` (kể cả chặn session-bound token tạo session `session_id=None`) / `--pace-dev-no-auth`, `deny_upgrade()` pre-accept, precedence ngôn ngữ + `validation_error` non-fatal, và tương thích `lifespan="off"`.
 - [x] `basic_server.py` thêm `expose_headers=["X-Audio-Format"]`, mount `pace_router` có điều kiện theo `config.pace`, bảo toàn 100% route gốc.
-- [x] 59/59 test trong `tests/pace/`, 159/159 test trong 8 bộ hồi quy lõi (1 skipped do phụ thuộc nền tảng), và `ruff check whisperlivekit tests` đều pass sạch.
+- [x] 62/62 test trong `tests/pace/`, 159/159 test trong 8 bộ hồi quy lõi (1 skipped do phụ thuộc nền tảng), và `ruff check whisperlivekit tests` đều pass sạch.
 
 #### Mục fail / chưa làm
 - `segmentation.py`, `av_fusion.py`, và `turn_refiner.py` (Pass 2) thuộc phạm vi Chặng 3 (hiện `TurnState.end_turn()` sử dụng nhánh Pass-1 fallback có chữ ký HMAC chuẩn khi `pace_turn_refiner is None`).
@@ -349,6 +356,9 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
    - `router.py` quy đổi `SessionStore._clock()` (monotonic) sang Unix epoch giây ở tầng API response mà vẫn giữ TTL miễn nhiễm chỉnh đồng hồ hệ thống bên trong `SessionStore`.
 4. **Kiểm thử `/enroll` bằng speech người thật đóng gói sẵn trong repo:**
    - Khám phá sẵn 2 fixture LibriSpeech 16kHz (`tests/fixtures/sortformer_2spk/6930-75918-0000.flac` và `7902-96591-0000.flac`), cho phép test `/enroll` chạy qua Silero VAD ONNX thật và PyAV OGG/Opus encoder không cần mock VAD.
+5. **Hardening Chặng 2 (nguyên tử bộ đệm PCM, precedence ngôn ngữ, và token ràng buộc session):**
+   - Khi `session.language == "auto"` (mặc định của `CreateSessionRequest`), việc truyền `"auto"` vào `SessionASRProxy` làm `_override_language=True` và ghi đè `--lan` của server; chỉ truyền override khi `start_turn` hoặc `session.language` khác `"auto"` giúp giữ nguyên cấu hình `--lan` và tương thích với `cohere` `sentence` trimming.
+   - Với `POST /api/v1/pace/sessions`, kiểm tra tường minh `claims.session_id is not None and normalized_sid is None` ngăn `gpuToken` ràng buộc phiên tạo session UUID ngẫu nhiên ngoài phạm vi được cấp.
 
 #### Mục cần thêm context
 - Không có vướng mắc chặn Chặng 3. Khi bước sang Chặng 4–5 vẫn cần đối chiếu hợp đồng mở rộng `student_metrics` và endpoint/payload sidecar TTS từ `PACE-BE` / `PACE-FE`.
@@ -359,10 +369,10 @@ $ .venv/bin/ruff check whisperlivekit tests
 All checks passed!
 
 $ .venv/bin/pytest -v tests/pace/
-======================== 59 passed, 1 warning in 5.43s =========================
+======================== 62 passed, 1 warning in 5.91s =========================
 
 $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/test_session_limits.py tests/test_backends.py tests/test_audio_formats.py tests/test_pause_segmentation.py tests/test_speaker_boundaries.py tests/test_streaming_lifecycle.py
-159 passed, 1 skipped, 1 warning in 10.75s
+159 passed, 1 skipped, 1 warning in 10.64s
 ```
 
 ---
