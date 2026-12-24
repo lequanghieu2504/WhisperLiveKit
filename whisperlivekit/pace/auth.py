@@ -78,7 +78,13 @@ def resolve_shared_secret(secret: Optional[str] = None) -> Optional[str]:
 def canonical_json(payload: dict[str, Any] | BaseModel) -> str:
     """Serialize a dict or Pydantic BaseModel into deterministic canonical JSON."""
     data = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        data,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def _b64url_encode(raw: bytes) -> str:

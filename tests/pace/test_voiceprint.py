@@ -301,3 +301,68 @@ def test_decode_audio_to_16k_mono_wav_and_pcm():
     decoded_pcm = decode_audio_to_16k_mono(pcm_samples.tobytes(), format_hint="pcm")
     assert decoded_pcm.shape == (1600,)
     assert np.max(np.abs(decoded_pcm)) <= 1.0
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_maybe_adapt_ema_rejects_non_finite_scalars_and_vectors(bad_val):
+    c = l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    new_v = l2_normalize(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+
+    assert maybe_adapt_ema(c, new_v, duration_s=bad_val, is_overlap=False, best_score=0.9, second_best_score=0.1) is None
+    assert maybe_adapt_ema(c, new_v, duration_s=3.0, is_overlap=False, best_score=bad_val, second_best_score=0.1) is None
+    assert maybe_adapt_ema(c, new_v, duration_s=3.0, is_overlap=False, best_score=0.9, second_best_score=bad_val) is None
+
+    bad_centroid = np.array([1.0, bad_val, 0.0, 0.0], dtype=np.float32)
+    bad_new = np.array([0.0, 1.0, bad_val, 0.0], dtype=np.float32)
+    assert maybe_adapt_ema(bad_centroid, new_v, duration_s=3.0, is_overlap=False, best_score=0.9, second_best_score=0.1) is None
+    assert maybe_adapt_ema(c, bad_new, duration_s=3.0, is_overlap=False, best_score=0.9, second_best_score=0.1) is None
+
+    with pytest.raises(ValueError, match="alpha"):
+        maybe_adapt_ema(c, new_v, duration_s=3.0, is_overlap=False, best_score=0.9, second_best_score=0.1, alpha=bad_val)
+
+
+@pytest.mark.parametrize(
+    "corrupt_bytes",
+    [
+        b"RIFF\x00\x00\x00\x00WAVEfmt_corrupt!",
+        b"fLaC\x00\x00\x00\x00corrupt_flac_bytes",
+        b"OggS\x00\x02\x00\x00corrupt_ogg_data",
+        b"\x1a\x45\xdf\xa3corrupt_webm_bytes",
+        b"ID3\x03\x00\x00\x00corrupt_mp3_data!",
+        b"\x00\x00\x00\x18ftypmp42corrupt_m4a!",
+    ],
+)
+def test_decode_audio_to_16k_mono_rejects_corrupt_containers_without_pcm_fallback(corrupt_bytes):
+    assert len(corrupt_bytes) % 2 == 0
+    with pytest.raises(ValueError):
+        decode_audio_to_16k_mono(corrupt_bytes, format_hint=None)
+
+
+def test_decode_audio_to_16k_mono_normalizes_explicit_container_errors_to_value_error():
+    with pytest.raises(ValueError, match="Failed to decode wav audio"):
+        decode_audio_to_16k_mono(b"RIFF\x00\x00\x00\x00WAVEfmt_corrupt!", format_hint="wav")
+    with pytest.raises(ValueError, match="Failed to decode flac audio"):
+        decode_audio_to_16k_mono(b"fLaC\x00\x00\x00\x00corrupt_flac_bytes", format_hint="flac")
+
+
+def test_enroll_student_merges_overlapping_custom_vad_intervals():
+    embedder = FakeSpeakerEmbedder(dim=256, seed=99)
+    # 2.99s audio (47840 samples) must NOT pass 3.0s gate via overlapping VAD intervals
+    short_audio = _make_voiced_signal(2.99, f0_hz=135.0, amplitude=0.2)
+    with pytest.raises(EnrollmentError, match="Insufficient speech"):
+        enroll_student(
+            "sv_ov",
+            short_audio,
+            embedder,
+            vad_fn=lambda a: [(16000, len(a) + 500), (0, 32000)],
+        )
+
+    # Unsorted/overlapping/adjacent intervals on 3.5s audio merge to exact 3.5s
+    valid_audio = _make_voiced_signal(3.5, f0_hz=135.0, amplitude=0.2)
+    res = enroll_student(
+        "sv_merged",
+        valid_audio,
+        embedder,
+        vad_fn=lambda a: [(32000, len(a)), (16000, 32000), (0, 24000)],
+    )
+    assert math.isclose(res.speech_duration_s, 3.5, abs_tol=1e-4)

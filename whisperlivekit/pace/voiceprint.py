@@ -379,6 +379,21 @@ def _resample_to_16k_mono(audio: np.ndarray, orig_sr: int) -> np.ndarray:
     return resample_poly(arr, up, down).astype(np.float32)
 
 
+_CONTAINER_MAGIC_PREFIXES = (
+    b"RIFF",
+    b"fLaC",
+    b"OggS",
+    b"\x1a\x45\xdf\xa3",
+    b"ID3",
+)
+
+
+def _has_container_magic(data: bytes) -> bool:
+    return data.startswith(_CONTAINER_MAGIC_PREFIXES) or (
+        len(data) >= 8 and data[4:8] == b"ftyp"
+    )
+
+
 def decode_audio_to_16k_mono(data: bytes, format_hint: Optional[str] = None) -> np.ndarray:
     """Decode WAV, FLAC, OGG, WebM/Opus, or raw s16le PCM bytes into 16kHz mono float32."""
     if not data:
@@ -398,9 +413,9 @@ def decode_audio_to_16k_mono(data: bytes, format_hint: Optional[str] = None) -> 
 
             audio, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
             return _resample_to_16k_mono(audio, int(sr))
-        except Exception:
+        except Exception as exc:
             if fmt in ("wav", "wave", "flac"):
-                raise
+                raise ValueError(f"Failed to decode {fmt} audio: {exc}") from exc
 
     # Try PyAV for WebM/Opus or general container formats
     try:
@@ -455,7 +470,7 @@ def decode_audio_to_16k_mono(data: bytes, format_hint: Optional[str] = None) -> 
             raise ValueError(f"Failed to decode audio container ({fmt or 'auto'}).") from exc
 
     # Last-resort raw PCM s16le if no container header matched
-    if fmt == "" and len(data) % 2 == 0:
+    if fmt == "" and len(data) % 2 == 0 and not _has_container_magic(data):
         return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
     raise ValueError(f"Unsupported or unreadable audio format: {format_hint!r}")
@@ -511,15 +526,27 @@ def enroll_student(
 
     clipping_ratio = float(np.mean(np.abs(raw) >= 0.99))
 
-    segments = vad_fn(raw) if vad_fn is not None else extract_speech_segments(raw, sample_rate=SAMPLE_RATE)
-    speech_mask = np.zeros(raw.size, dtype=bool)
-    speech_chunks: list[np.ndarray] = []
-    for start_idx, end_idx in segments:
+    raw_segments = vad_fn(raw) if vad_fn is not None else extract_speech_segments(raw, sample_rate=SAMPLE_RATE)
+    clamped_segments: list[tuple[int, int]] = []
+    for start_idx, end_idx in raw_segments:
         s = max(0, min(raw.size, int(start_idx)))
         e = max(0, min(raw.size, int(end_idx)))
         if e > s:
-            speech_mask[s:e] = True
-            speech_chunks.append(raw[s:e])
+            clamped_segments.append((s, e))
+    clamped_segments.sort(key=lambda seg: (seg[0], seg[1]))
+
+    merged_segments: list[tuple[int, int]] = []
+    for s, e in clamped_segments:
+        if merged_segments and s <= merged_segments[-1][1]:
+            merged_segments[-1] = (merged_segments[-1][0], max(merged_segments[-1][1], e))
+        else:
+            merged_segments.append((s, e))
+
+    speech_mask = np.zeros(raw.size, dtype=bool)
+    speech_chunks: list[np.ndarray] = []
+    for s, e in merged_segments:
+        speech_mask[s:e] = True
+        speech_chunks.append(raw[s:e])
 
     speech_audio = np.concatenate(speech_chunks).astype(np.float32) if speech_chunks else np.zeros(0, dtype=np.float32)
     speech_duration_s = float(speech_audio.size / SAMPLE_RATE)
@@ -610,8 +637,23 @@ def maybe_adapt_ema(
     alpha: float = 0.1,
 ) -> Optional[np.ndarray]:
     """Perform controlled EMA voiceprint adaptation only when all 4 safety gates pass."""
-    if not 0.0 < alpha <= 1.0:
-        raise ValueError(f"EMA alpha must be in (0, 1], got {alpha}.")
+    if not math.isfinite(alpha) or not 0.0 < alpha <= 1.0:
+        raise ValueError(f"EMA alpha must be finite and in (0, 1], got {alpha}.")
+    if (
+        not math.isfinite(duration_s)
+        or not math.isfinite(best_score)
+        or (second_best_score is not None and not math.isfinite(second_best_score))
+    ):
+        return None
+    centroid_arr = np.asarray(centroid, dtype=np.float32).reshape(-1)
+    new_emb_arr = np.asarray(new_emb, dtype=np.float32).reshape(-1)
+    if (
+        centroid_arr.size == 0
+        or centroid_arr.shape != new_emb_arr.shape
+        or not np.all(np.isfinite(centroid_arr))
+        or not np.all(np.isfinite(new_emb_arr))
+    ):
+        return None
     if duration_s < EMA_MIN_DURATION_S:
         return None
     if is_overlap:
@@ -624,7 +666,7 @@ def maybe_adapt_ema(
     if margin + 1e-9 < EMA_MIN_MARGIN:
         return None
 
-    base = l2_normalize(centroid)
-    incoming = l2_normalize(new_emb)
+    base = l2_normalize(centroid_arr)
+    incoming = l2_normalize(new_emb_arr)
     updated = (1.0 - alpha) * base + alpha * incoming
     return l2_normalize(updated)

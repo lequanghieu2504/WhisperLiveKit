@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 # ---------------------------------------------------------------------------
 # REST Contracts
@@ -25,7 +25,7 @@ class CreateSessionRequest(BaseModel):
     students: list[StudentInput] = Field(default_factory=list)
     domain_terms: list[str] = Field(default_factory=list)
     language: str = "auto"
-    ttl_seconds: Optional[int] = Field(default=None, ge=1)
+    ttl_seconds: Optional[StrictInt] = Field(default=None, ge=1)
 
 
 class StudentStatusResponse(BaseModel):
@@ -102,7 +102,7 @@ class VisualTelemetryMessage(BaseModel):
     """Client JSON frame carrying synchronized 10fps visual telemetry."""
 
     type: Literal["visual_telemetry"] = "visual_telemetry"
-    t_ms: int = Field(..., ge=0)
+    t_ms: StrictInt = Field(..., ge=0)
     faces: list[FaceTelemetry] = Field(default_factory=list)
 
 

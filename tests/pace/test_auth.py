@@ -170,3 +170,22 @@ def test_sign_turn_final_canonical_json_and_dev_no_auth(monkeypatch):
         sign_turn_final(payload_a, secret=None, dev_no_auth=False)
 
     assert sign_turn_final(payload_a, secret=None, dev_no_auth=True) == "dev-no-auth"
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_canonical_json_and_sign_turn_final_reject_non_finite_floats(bad_val):
+    with pytest.raises(ValueError):
+        canonical_json({"x": bad_val})
+    with pytest.raises(ValueError):
+        sign_turn_final({"x": bad_val}, secret="my-secret")
+
+    payload = TurnFinalPayload(
+        session_id="s1",
+        turn_id="t1",
+        duration_s=bad_val,
+        response_latency_s=0.1,
+    )
+    with pytest.raises(ValueError):
+        canonical_json(payload)
+    with pytest.raises(ValueError):
+        sign_turn_final(payload, secret="my-secret")

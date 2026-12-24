@@ -155,3 +155,14 @@ def test_rest_and_ws_models_roundtrip_and_validation():
         VisualTelemetryMessage(type="visual_telemetry", t_ms=-1, faces=[])
     with pytest.raises(ValidationError):
         FaceTelemetry(student_id="", lip_modulation=0.1)
+
+
+@pytest.mark.parametrize("bool_json", ["true", "false"])
+def test_strict_int_fields_reject_booleans(bool_json):
+    with pytest.raises(ValidationError):
+        CreateSessionRequest.model_validate_json(f'{{"ttl_seconds": {bool_json}}}')
+    with pytest.raises(ValidationError):
+        VisualTelemetryMessage.model_validate_json(f'{{"t_ms": {bool_json}, "faces": []}}')
+
+    assert CreateSessionRequest.model_validate_json('{"ttl_seconds": 120}').ttl_seconds == 120
+    assert VisualTelemetryMessage.model_validate_json('{"t_ms": 0, "faces": []}').t_ms == 0
