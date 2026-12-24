@@ -21,6 +21,7 @@ COHERE_FILES = ["*.json", "*.jinja", "model*.safetensors", "alignment_tokenizer/
 # not a second spelling for it: neither CLI accepts one, and
 # ``WhisperLiveKitConfig`` rejects one on every path that reaches it.
 TRANSLATION_BACKENDS = ("nllb", "alignatt", "mlx-llm-mt", "hunyuan-mlx")
+PACE_SEGMENTATION_BACKENDS = ("auto", "pyannote", "silero")
 
 
 def validate_cohere_language(language: str) -> None:
@@ -235,6 +236,17 @@ class WhisperLiveKitConfig:
     # Share of max_concurrent_sessions one peer address may hold; 0 disables.
     max_sessions_per_client: int = 0
 
+    # PACE defense integration
+    pace: bool = False
+    pace_dev_no_auth: bool = False
+    # None = fallback to PACE_GPU_SHARED_SECRET environment variable at runtime.
+    pace_shared_secret: Optional[str] = None
+    pace_embedding_model: str = "onnx-community/wespeaker-voxceleb-resnet34-LM"
+    pace_segmentation_backend: str = "auto"
+    pace_tts_url: Optional[str] = None
+    pace_session_ttl_seconds: int = 3600
+    pace_asr_model_size: Optional[str] = None
+
     def __post_init__(self):
         if self.translation_backend not in TRANSLATION_BACKENDS:
             accepted = ", ".join(TRANSLATION_BACKENDS)
@@ -320,6 +332,18 @@ class WhisperLiveKitConfig:
                 raise ValueError(
                     "canary_lid_min_conf must be between 0 and 1."
                 )
+
+        if self.pace_segmentation_backend not in PACE_SEGMENTATION_BACKENDS:
+            accepted = ", ".join(PACE_SEGMENTATION_BACKENDS)
+            raise ValueError(
+                f"pace_segmentation_backend {self.pace_segmentation_backend!r} is not one of: {accepted}."
+            )
+        if (
+            isinstance(self.pace_session_ttl_seconds, bool)
+            or not isinstance(self.pace_session_ttl_seconds, int)
+            or self.pace_session_ttl_seconds < 1
+        ):
+            raise ValueError("pace_session_ttl_seconds must be a positive integer.")
 
         if self.backend == "cohere":
             label = "Cohere Transcribe 2"
