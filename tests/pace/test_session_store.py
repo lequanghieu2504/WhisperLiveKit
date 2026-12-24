@@ -125,3 +125,44 @@ def test_session_store_thread_safety_under_concurrent_access():
 
     assert store.count() == 40
     assert len(store.list_sessions()) == 40
+
+
+def test_defense_session_concurrent_centroid_updates_and_reads():
+    store = SessionStore(default_ttl_seconds=600)
+    sess = store.create_session(
+        session_id="concurrent-ema",
+        students=[
+            StudentInput(student_id="sv1", student_name="A"),
+            StudentInput(student_id="sv2", student_name="B"),
+        ],
+    )
+    init_vec = np.ones(64, dtype=np.float32) / 8.0
+    sess.update_student_centroid("sv1", init_vec)
+    with pytest.raises(StudentNotFoundError):
+        sess.update_student_centroid("missing", init_vec)
+
+    def writer(i: int) -> None:
+        vec = np.full(64, float((i % 7) + 1), dtype=np.float32)
+        vec /= np.linalg.norm(vec)
+        if i % 2 == 0:
+            sess.update_student_centroid("sv1", vec)
+        else:
+            store.update_student_centroid("concurrent-ema", "sv1", vec)
+
+    def reader(_: int) -> None:
+        cents = sess.enrolled_centroids()
+        assert "sv1" in cents
+        assert cents["sv1"].dtype == np.float32
+        assert np.all(np.isfinite(cents["sv1"]))
+        names = sess.student_names()
+        assert names == {"sv1": "A", "sv2": "B"}
+        resp = sess.to_response()
+        assert resp.students[0].enrolled is True
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [
+            pool.submit(writer if idx % 2 == 0 else reader, idx)
+            for idx in range(80)
+        ]
+        for f in futures:
+            f.result()

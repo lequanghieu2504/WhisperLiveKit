@@ -49,39 +49,60 @@ class DefenseSession:
     last_accessed_at: float = 0.0
     expires_at: float = 0.0
     ttl_seconds: int = 3600
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False, compare=False
+    )
 
     def enrolled_centroids(self) -> dict[str, np.ndarray]:
         """Return a copy of all enrolled student centroids keyed by ``student_id``."""
-        return {
-            sid: profile.centroid.copy()
-            for sid, profile in self.students.items()
-            if profile.enrolled and profile.centroid is not None
-        }
+        with self._lock:
+            return {
+                sid: profile.centroid.copy()
+                for sid, profile in self.students.items()
+                if profile.enrolled and profile.centroid is not None
+            }
 
     def student_names(self) -> dict[str, str]:
         """Return mapping of ``student_id -> student_name``."""
-        return {sid: profile.student_name for sid, profile in self.students.items()}
+        with self._lock:
+            return {sid: profile.student_name for sid, profile in self.students.items()}
+
+    def update_student_centroid(
+        self, student_id: str, new_centroid: np.ndarray
+    ) -> StudentProfile:
+        """Thread-safely update a student's voiceprint centroid inside this session."""
+        copied = np.asarray(new_centroid, dtype=np.float32).copy()
+        with self._lock:
+            profile = self.students.get(student_id)
+            if profile is None:
+                raise StudentNotFoundError(
+                    f"Student {student_id!r} not found in session {self.session_id!r}."
+                )
+            profile.centroid = copied
+            profile.enrolled = True
+            return profile
 
     def to_response(self) -> SessionResponse:
         """Convert internal session state to the public ``SessionResponse`` schema."""
-        return SessionResponse(
-            session_id=self.session_id,
-            students=[
-                StudentStatusResponse(
-                    student_id=p.student_id,
-                    student_name=p.student_name,
-                    enrolled=p.enrolled,
-                    embeddings_count=p.embeddings_count,
-                    speech_duration_s=p.speech_duration_s,
-                )
-                for p in self.students.values()
-            ],
-            domain_terms=list(self.domain_terms),
-            language=self.language,
-            created_at=self.created_at,
-            expires_at=self.expires_at,
-            ttl_seconds=self.ttl_seconds,
-        )
+        with self._lock:
+            return SessionResponse(
+                session_id=self.session_id,
+                students=[
+                    StudentStatusResponse(
+                        student_id=p.student_id,
+                        student_name=p.student_name,
+                        enrolled=p.enrolled,
+                        embeddings_count=p.embeddings_count,
+                        speech_duration_s=p.speech_duration_s,
+                    )
+                    for p in self.students.values()
+                ],
+                domain_terms=list(self.domain_terms),
+                language=self.language,
+                created_at=self.created_at,
+                expires_at=self.expires_at,
+                ttl_seconds=self.ttl_seconds,
+            )
 
 
 class SessionStore:
@@ -203,12 +224,13 @@ class SessionStore:
         """Return a registered student profile from an active session."""
         with self._lock:
             session = self.get_session(session_id, touch=touch)
-            profile = session.students.get(student_id)
-            if profile is None:
-                raise StudentNotFoundError(
-                    f"Student {student_id!r} not found in session {session_id!r}."
-                )
-            return profile
+            with session._lock:
+                profile = session.students.get(student_id)
+                if profile is None:
+                    raise StudentNotFoundError(
+                        f"Student {student_id!r} not found in session {session_id!r}."
+                    )
+                return profile
 
     def update_student_enrollment(
         self,
@@ -219,13 +241,20 @@ class SessionStore:
         speech_duration_s: float,
     ) -> StudentProfile:
         """Persist enrollment centroid and quality statistics for a student."""
+        copied = np.asarray(centroid, dtype=np.float32).copy()
         with self._lock:
-            profile = self.get_student(session_id, student_id, touch=True)
-            profile.centroid = np.asarray(centroid, dtype=np.float32).copy()
-            profile.embeddings_count = int(embeddings_count)
-            profile.speech_duration_s = float(speech_duration_s)
-            profile.enrolled = True
-            return profile
+            session = self.get_session(session_id, touch=True)
+            with session._lock:
+                profile = session.students.get(student_id)
+                if profile is None:
+                    raise StudentNotFoundError(
+                        f"Student {student_id!r} not found in session {session_id!r}."
+                    )
+                profile.centroid = copied
+                profile.embeddings_count = int(embeddings_count)
+                profile.speech_duration_s = float(speech_duration_s)
+                profile.enrolled = True
+                return profile
 
     def update_student_centroid(
         self,
@@ -235,10 +264,8 @@ class SessionStore:
     ) -> StudentProfile:
         """Update an enrolled student's centroid (e.g., after controlled EMA adaptation)."""
         with self._lock:
-            profile = self.get_student(session_id, student_id, touch=True)
-            profile.centroid = np.asarray(new_centroid, dtype=np.float32).copy()
-            profile.enrolled = True
-            return profile
+            session = self.get_session(session_id, touch=True)
+            return session.update_student_centroid(student_id, new_centroid)
 
     def get_enrolled_centroids(self, session_id: str) -> dict[str, np.ndarray]:
         """Thread-safe snapshot of enrolled student centroids for a session."""
