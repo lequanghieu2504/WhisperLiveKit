@@ -406,15 +406,18 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
 - `ec9c55b` — `feat(pace): add DefenseSession lock and Pass 2 TurnSegmenter backends` (`whisperlivekit/pace/session_store.py`, `whisperlivekit/pace/segmentation.py`, `tests/pace/test_session_store.py`, `tests/pace/test_segmentation.py`)
 - `40cc3d9` — `feat(pace): implement confidence-gated AudioVisualFusion` (`whisperlivekit/pace/av_fusion.py`, `tests/pace/test_av_fusion.py`)
 - `7c57f8f` — `feat(pace): implement TurnRefiner Pass 2 pipeline and wire router/server` (`whisperlivekit/pace/turn_refiner.py`, `whisperlivekit/pace/router.py`, `whisperlivekit/pace/__init__.py`, `whisperlivekit/basic_server.py`, `tests/pace/test_turn_refiner.py`, `tests/pace/test_router_ws.py`)
-- *(Doc commit ngay sau `7c57f8f`: `docs(pace): record M3 Pass 2 implementation, smoke test, and test results`)*
+- `6807126` — `docs(pace): record M3 Pass 2 implementation, smoke test, and test results` (`docs/pace-improve.md`)
+- `f42ba7c` — `docs(pace): record M3 verification status after quota interruption` (`docs/pace-improve.md`)
+- `aa59cdb` — `fix(pace): harden M3 Pass 2 EMA guard, async fusion offload, noise check, and VAD sort` (`whisperlivekit/pace/segmentation.py`, `whisperlivekit/pace/av_fusion.py`, `whisperlivekit/pace/turn_refiner.py`, `tests/pace/test_segmentation.py`, `tests/pace/test_av_fusion.py`, `tests/pace/test_turn_refiner.py`)
+- *(Doc commit ngay sau `aa59cdb`: `docs(pace): record M3 independent review fixes and final verification`)*
 
 #### Mục complete
 - [x] `DefenseSession` thread-safe với `_lock` (`RLock`) và thứ tự khoá an toàn cùng `SessionStore`.
-- [x] `segmentation.py` hoàn chỉnh `PyannoteSegmenter` (powerset + multi-window), `SileroChangePointSegmenter` (Silero VAD ONNX + embedding change-point + greedy NMS), và `create_segmenter` auto fallback.
-- [x] `av_fusion.py` hoàn chỉnh cửa sổ `±150ms`, timebase fallback `t_ms`/`server_ms`, gating `0.80`/`0.45`/`1.0`, lọc `external_noise`, xử lý `overlap`, bảo vệ `< 400` mẫu và `NaN`/`±Inf`.
-- [x] `turn_refiner.py` hoàn chỉnh chạy song song Full-Turn `faster-whisper` + `TurnSegmenter`, resolver `WhisperModel` kèm materialise generator trong lock, làm mượt ranh giới câu, Controlled EMA, `student_metrics` cơ bản & `silent_students`, `pass2_latency_ms`, và ký HMAC `turn_final`.
+- [x] `segmentation.py` hoàn chỉnh `PyannoteSegmenter` (powerset + multi-window), `SileroChangePointSegmenter` (Silero VAD ONNX + embedding change-point + greedy NMS + sắp xếp đoạn VAD trước khi gộp), và `create_segmenter` auto fallback.
+- [x] `av_fusion.py` hoàn chỉnh cửa sổ `±150ms`, timebase fallback `t_ms`/`server_ms`, gating `0.80`/`0.45`/`1.0`, lọc `external_noise` (chỉ khi đã có `audio_scores`), xử lý `overlap`, bảo vệ `< 400` mẫu và `NaN`/`±Inf`.
+- [x] `turn_refiner.py` hoàn chỉnh chạy song song Full-Turn `faster-whisper` + `TurnSegmenter`, offload `av_fusion.fuse()` sang `asyncio.to_thread()`, resolver `WhisperModel` kèm materialise generator trong lock, làm mượt ranh giới câu, Controlled EMA (chặn thích nghi khi visual ghi đè audio top-1), `student_metrics` cơ bản & `silent_students`, `pass2_latency_ms`, và ký HMAC `turn_final`.
 - [x] `router.py`, `basic_server.py`, `pace/__init__.py` gắn kết Pass 2 trọn vẹn mà vẫn tương thích `lifespan="off"` và bảo toàn 100% route gốc.
-- [x] 78/78 tests trong `tests/pace/`, 159/159 tests trong 8 bộ hồi quy lõi (1 skipped), `ruff check`, và smoke test model thật trên CPU đều pass sạch.
+- [x] 79/79 tests trong `tests/pace/`, 159/159 tests trong 8 bộ hồi quy lõi (1 skipped), `ruff check`, và smoke test model thật trên CPU đều pass sạch.
 
 #### Mục fail / chưa làm
 - Chưa test thực tế `PyannoteSegmenter` với `pyannote/segmentation-3.0` thật do máy dev là CPU-only và không có `HF_TOKEN` / `pyannote.audio` (đã kiểm chứng powerset decoding & multi-window aggregation qua mocked `model_loader`).
@@ -435,29 +438,32 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
 - Không có vướng mắc chặn Chặng 4. Trước khi triển khai Chặng 4–5 cần chốt với `PACE-BE` / `PACE-FE`: (1) danh sách khóa mở rộng cụ thể trong `student_metrics` (WPM, pause threshold ms, filler words tiếng Việt/Anh, `gaze_forward_ratio`, `lip_engagement`), và (2) URL/payload chuẩn của dịch vụ TTS sidecar (`--pace-tts-url`).
 
 #### Trạng thái cổng kiểm định Chặng 3
-- Vòng kiểm định độc lập (`reviewer` / `challenger` / `auditor`) cho Chặng 3 **chưa chạy** vì đội agent dừng giữa chừng do hết quota (HTTP 429). Chặng 1 và 2 đã qua đủ 3 cổng.
-- Đã kiểm lại thủ công sau đó: `ruff` sạch, 78/78 `tests/pace/`, 159 passed / 1 skipped ở 8 bộ hồi quy lõi.
-- Khuyến nghị: chạy review/challenge thủ công Chặng 3 (nhất là `av_fusion.py`, `turn_refiner.py`) trước khi bắt đầu Chặng 4.
+- **PASSED** (đã hoàn tất review & adversarial hardening thủ công độc lập tại commit `aa59cdb`).
+- 4 lỗi biên cạnh đã phát hiện và khắc phục kèm regression test:
+  1. `segmentation.py` (`SileroChangePointSegmenter._get_vad_regions`): sắp xếp các đoạn VAD theo `(s, e)` trước khi gộp để không làm rơi đoạn sớm khi `vad_fn` trả về chưa sắp thứ tự.
+  2. `av_fusion.py` (`AudioVisualFusion.fuse`): bổ sung điều kiện `and bool(audio_scores)` khi lọc `external_noise` để không loại nhầm lời nói khi `embedder is None` hoặc chưa tính được điểm audio.
+  3. `turn_refiner.py` (`TurnRefiner._run_ema_adaptation`): chỉ cập nhật centroid EMA khi `seg.student_id` thực sự là người đứng đầu điểm audio trong `seg.audio_scores` (so sánh trực tiếp với `max(seg.audio_scores.values())` thay vì `best_audio_score` đã làm tròn 4 chữ số), tránh cập nhật nhầm giọng khi visual gating (`alpha=0.45`) ghi đè.
+  4. `turn_refiner.py` (`TurnRefiner.refine_turn`): offload `self.av_fusion.fuse(...)` sang `asyncio.to_thread(...)` để không chặn event loop.
 
 #### Kết quả kiểm thử / đo đạc thực tế
-- **Lint & Test tự động (trạng thái code Chặng 3 `7c57f8f`):**
+- **Lint & Test tự động (trạng thái code Chặng 3 `aa59cdb`):**
 ```text
 $ .venv/bin/ruff check whisperlivekit tests
 All checks passed!
 
 $ .venv/bin/pytest -v tests/pace/
-======================== 78 passed, 1 warning in 7.31s =========================
+======================== 79 passed, 1 warning in 7.97s =========================
 
 $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/test_session_limits.py tests/test_backends.py tests/test_audio_formats.py tests/test_pause_segmentation.py tests/test_speaker_boundaries.py tests/test_streaming_lifecycle.py
-159 passed, 1 skipped, 1 warning in 10.53s
+159 passed, 1 skipped, 1 warning in 11.33s
 ```
-- **Smoke test model thật trên CPU (`onnx-community/wespeaker-voxceleb-resnet34-LM` + `silero_vad.onnx` + `Systran/faster-whisper-small` int8, audio ghép 2 người nói LibriSpeech dài `6.0s`):**
+- **Smoke test model thật trên CPU (`onnx-community/wespeaker-voxceleb-resnet34-LM` + `silero_vad.onnx` + `Systran/faster-whisper-small` int8, audio ghép 2 người nói LibriSpeech dài `7.1s`, enroll nhân đôi clip để đạt `>= 3.0s` speech QC):**
 ```text
-Warm load: WeSpeaker ONNX=646.2 ms, faster-whisper small=1381.6 ms
-Segmenter: silero
-pass2_latency_ms: 3500.57 (cold), 3372.62 (warm) | duration_s: 6.0
-  [0.56..3.16] s1 alpha=0.7462 conf=0.7948 words=8: Concord returned to its place amidst the tents.
-  [3.86..5.64] s2 alpha=0.5242 conf=0.7401 words=8: I'm from the cutter lying off the coast.
-silent_students: []
-Signature HMAC-SHA256: verified
+LOAD wespeaker_ms=840.0 fw_small_ms=1627.4 segmenter=silero
+RUN=cold pass2_latency_ms=3761.44 duration_s=7.1 silent=[] sig_ok=True
+  [1.06..3.66] s1 alpha=1.0 conf=0.6902 words=8: Concorde returned to its place amidst the tents.
+  [4.46..6.24] s2 alpha=1.0 conf=0.6835 words=8: I'm from the cutter lying off the coast.
+RUN=warm pass2_latency_ms=3488.88 duration_s=7.1 silent=[] sig_ok=True
+  [1.06..3.66] s1 alpha=1.0 conf=0.6902 words=8: Concorde returned to its place amidst the tents.
+  [4.46..6.24] s2 alpha=1.0 conf=0.6835 words=8: I'm from the cutter lying off the coast.
 ```
