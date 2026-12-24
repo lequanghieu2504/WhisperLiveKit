@@ -244,21 +244,30 @@
 5. **Quản lý phiên thread-safe (`whisperlivekit/pace/session_store.py`):**
    - Triển khai `SessionStore` (`threading.RLock`, `DefenseSession`, `StudentProfile`) với `ttl_seconds` có thể cấu hình, sliding refresh trên `get_session(..., touch=True)`, lazy + explicit `purge_expired()`, và injectable `clock` phục vụ kiểm thử TTL tức thời không cần `sleep`.
 6. **Unit tests offline (`tests/pace/`):**
-   - Tạo 5 bộ test: `test_config.py`, `test_auth.py`, `test_schemas.py`, `test_voiceprint.py`, `test_session_store.py` (28 test cases) và export tiện ích trong `whisperlivekit/pace/__init__.py`.
+   - Tạo 5 bộ test: `test_config.py`, `test_auth.py`, `test_schemas.py`, `test_voiceprint.py`, `test_session_store.py` (ban đầu 28 test cases, mở rộng lên 44 test cases sau vòng hardening Chặng 1) và export tiện ích trong `whisperlivekit/pace/__init__.py`.
+7. **Khắc phục biên cạnh sau Adversarial Challenge & Review vòng 1 (`d6050a0`):**
+   - `voiceprint.py` (`maybe_adapt_ema`): kiểm tra `math.isfinite` cho `alpha`, `duration_s`, `best_score`, `second_best_score` và `np.all(np.isfinite(...))` / shape khớp nhau cho `centroid`, `new_emb`; trả về `None` sạch nếu phát hiện `NaN`/`±Inf` để không làm lệch centroid.
+   - `auth.py` (`canonical_json` / `sign_turn_final`): bật `allow_nan=False` trong `json.dumps(...)` để từ chối giá trị phi hữu hạn (`NaN`/`Infinity`/`-Infinity`) bằng `ValueError`, bảo đảm tương thích RFC 8259 và `.NET 9` `System.Text.Json`.
+   - `voiceprint.py` (`decode_audio_to_16k_mono`): chặn fallback raw PCM khi bytes mở đầu bằng magic header container (`RIFF`, `fLaC`, `OggS`, `\x1a\x45\xdf\xa3`, `ID3`, `ftyp` tại offset 4) và chuẩn hoá lỗi `soundfile` khi có `format_hint` tường minh sang `ValueError`.
+   - `voiceprint.py` (`enroll_student`): sắp xếp và gộp các đoạn `(start, end)` chồng lấn hoặc liền kề từ `vad_fn` (clamp vào `[0, len(audio)]`) trước khi cắt `speech_chunks` và tính `speech_duration_s` / `noise_samples`.
+   - `schemas.py` (`CreateSessionRequest.ttl_seconds`, `VisualTelemetryMessage.t_ms`): dùng `StrictInt` để từ chối boolean JSON (`true`/`false`) thay vì ép kiểu thành `1`/`0`.
+   - Bổ sung 16 test hồi quy trong `test_auth.py`, `test_schemas.py`, `test_voiceprint.py` (tổng 44 test cases).
 
 #### Danh sách commit
 - `9671af2` — `feat(pace): add PACE configuration fields and CLI flags` (`whisperlivekit/config.py`, `whisperlivekit/parse_args.py`, `tests/pace/__init__.py`, `tests/pace/test_config.py`)
 - `0ff4187` — `feat(pace): implement two-way HMAC auth and Pydantic REST/WS schemas` (`whisperlivekit/pace/auth.py`, `whisperlivekit/pace/schemas.py`, `tests/pace/test_auth.py`, `tests/pace/test_schemas.py`)
 - `507efa3` — `feat(pace): implement WeSpeaker voiceprint enrollment, Silero VAD QC, and TTL session store` (`whisperlivekit/pace/__init__.py`, `whisperlivekit/pace/voiceprint.py`, `whisperlivekit/pace/session_store.py`, `tests/pace/test_voiceprint.py`, `tests/pace/test_session_store.py`)
-- *(Follow-up doc commit ngay sau `507efa3`: `docs(pace): record M1 implementation, commits, and test results`)*
+- `504eddd` — `docs(pace): record M1 implementation, commits, and test results` (`docs/pace-improve.md`)
+- `d6050a0` — `fix(pace): harden M1 edge cases from challenger & reviewer findings` (`whisperlivekit/pace/auth.py`, `whisperlivekit/pace/schemas.py`, `whisperlivekit/pace/voiceprint.py`, `tests/pace/test_auth.py`, `tests/pace/test_schemas.py`, `tests/pace/test_voiceprint.py`)
+- *(Follow-up doc commit ngay sau `d6050a0`: `docs(pace): record M1 challenger remediation commit and test results`)*
 
 #### Mục complete
 - [x] `config.py` & `parse_args.py` mở rộng đầy đủ cờ `--pace*` tương thích ngược 100%, validation chạy với mọi `backend`.
-- [x] `auth.py` xác thực `gpuToken` (cả HS256 JWT và compact 2-part hex/base64url), `--pace-dev-no-auth`, và ký `turn_final` canonical JSON.
-- [x] `schemas.py` khớp chính xác contract `turn_final` và cho phép `StudentMetrics` mở rộng ở Chặng 4 (`extra="allow"`).
-- [x] `voiceprint.py` hoàn chỉnh `rms_normalize`, `WeSpeakerOnnxEmbedder`, `FakeSpeakerEmbedder`, Silero VAD offline, `decode_audio_to_16k_mono`, `enroll_student` (`similar_pairs > 0.72`), và `maybe_adapt_ema`.
+- [x] `auth.py` xác thực `gpuToken` (cả HS256 JWT và compact 2-part hex/base64url), `--pace-dev-no-auth`, và ký `turn_final` canonical JSON (từ chối `NaN`/`Infinity` theo RFC 8259).
+- [x] `schemas.py` khớp chính xác contract `turn_final`, chặn boolean coercion bằng `StrictInt` ở `ttl_seconds` / `t_ms`, và cho phép `StudentMetrics` mở rộng ở Chặng 4 (`extra="allow"`).
+- [x] `voiceprint.py` hoàn chỉnh `rms_normalize`, `WeSpeakerOnnxEmbedder`, `FakeSpeakerEmbedder`, Silero VAD offline, `decode_audio_to_16k_mono` (chặn PCM fallback trên container lỗi & chuẩn hoá `ValueError`), `enroll_student` (gộp VAD segments & `similar_pairs > 0.72`), và `maybe_adapt_ema` (an toàn trước `NaN`/`±Inf`).
 - [x] `session_store.py` thread-safe kèm TTL & kiểm thử đa luồng.
-- [x] 28/28 unit tests trong `tests/pace/`, 60/60 tests không hồi quy (`test_server.py`, `test_session_context.py`, `test_session_limits.py`), và `ruff check` đều pass sạch.
+- [x] 44/44 unit tests trong `tests/pace/`, 60/60 tests không hồi quy (`test_server.py`, `test_session_context.py`, `test_session_limits.py`), và `ruff check` đều pass sạch.
 
 #### Mục fail / chưa làm
 - Chưa tải/chạy model WeSpeaker ONNX thật từ HuggingFace trong Chặng 1 (dự kiến thực hiện ở smoke test model thật Chặng 3/M4 theo lộ trình; tensor I/O & FBank đã được xác minh trực tiếp qua file ONNX inspector trong khảo sát trước khi code và unit test mock).
@@ -271,8 +280,10 @@
    - `onnx-community/wespeaker-voxceleb-resnet34-LM` đặt file ở `onnx/model.onnx` với tensor `input_features` → `last_hidden_state`, trong khi `Wespeaker/wespeaker-voxceleb-resnet34-LM` đặt ở `voxceleb_resnet34_LM.onnx` với `feats` → `embs`; cả hai đều xuất embedding **chưa L2-normalize** (norm `~1.0626`) và yêu cầu **external utterance-level CMVN** trên 80-dim Kaldi FBank (`window_type="hamming"`, waveform scale `32768.0`). `WeSpeakerOnnxEmbedder` tự động xử lý cả hai biến thể.
 3. **`FixedVADIterator` không tự đóng đoạn thoại tại EOF và bỏ qua đuôi `< 512` mẫu:**
    - `extract_speech_segments()` padding phần đuôi thành bội của `512` mẫu và chủ động đóng đoạn khi `vad.triggered` còn mở ở cuối buffer để không mất đoạn nói ở cuối clip enrollment.
-4. **Sai số dấu phẩy động IEEE-754 tại biên `margin >= 0.15` trong `maybe_adapt_ema()`:**
-   - Phép trừ `0.95 - 0.80` trong float64 cho kết quả `0.1499999999999999 < 0.15`. Đã thêm dung sai `1e-9` (`margin + 1e-9 >= 0.15`) để ranh giới `0.15` chính xác về mặt toán học trong khi vẫn từ chối `0.149`.
+4. **Sai số dấu phẩy động IEEE-754 tại biên `margin >= 0.15` & kiểm soát `NaN`/`Inf`:**
+   - Phép trừ `0.95 - 0.80` trong float64 cho kết quả `0.1499999999999999 < 0.15`, đồng thời mọi phép so sánh `<` với `NaN` đều trả về `False`. Đã thêm dung sai `1e-9` (`margin + 1e-9 >= 0.15`) và kiểm tra `math.isfinite` / `np.isfinite` ở đầu `maybe_adapt_ema()`, cùng `allow_nan=False` trong `canonical_json()`.
+5. **Hardening giải mã audio & Pydantic v2 `StrictInt`:**
+   - Không fallback về raw PCM khi bytes mang magic header container (`RIFF`, `fLaC`, `OggS`, WebM EBML, `ID3`, `ftyp`) và thống nhất ném `ValueError` khi decode container lỗi; dùng `StrictInt` cho `ttl_seconds` và `t_ms` để tránh ép kiểu boolean JSON.
 
 #### Mục cần thêm context
 - Không có vướng mắc chặn Chặng 2. Các điểm đối chiếu ở Chặng 4–5 (danh sách chỉ số `student_metrics` mở rộng và endpoint TTS sidecar) tiếp tục giữ nguyên theo Chặng 0.
@@ -283,10 +294,10 @@ $ .venv/bin/ruff check whisperlivekit tests
 All checks passed!
 
 $ .venv/bin/pytest -v tests/pace/
-======================== 28 passed, 1 warning in 3.22s =========================
+======================== 44 passed, 1 warning in 3.39s =========================
 
 $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/test_session_limits.py
-60 passed, 1 warning in 8.13s
+60 passed, 1 warning in 8.22s
 ```
 
 ---
