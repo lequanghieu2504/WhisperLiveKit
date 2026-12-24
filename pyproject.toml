@@ -40,6 +40,7 @@ dependencies = [
 test = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
+    "httpx",
     "datasets>=2.14",
     "librosa",
     "deepgram-sdk==7.23.0",
@@ -347,6 +348,7 @@ packages = [
     "whisperlivekit.voxtral_mlx",
     "whisperlivekit.silero_vad_models",
     "whisperlivekit.benchmark",
+    "whisperlivekit.pace",
 ]
 
 [tool.setuptools.package-data]
