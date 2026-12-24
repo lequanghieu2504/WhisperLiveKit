@@ -434,6 +434,11 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
 #### Mục cần thêm context
 - Không có vướng mắc chặn Chặng 4. Trước khi triển khai Chặng 4–5 cần chốt với `PACE-BE` / `PACE-FE`: (1) danh sách khóa mở rộng cụ thể trong `student_metrics` (WPM, pause threshold ms, filler words tiếng Việt/Anh, `gaze_forward_ratio`, `lip_engagement`), và (2) URL/payload chuẩn của dịch vụ TTS sidecar (`--pace-tts-url`).
 
+#### Trạng thái cổng kiểm định Chặng 3
+- Vòng kiểm định độc lập (`reviewer` / `challenger` / `auditor`) cho Chặng 3 **chưa chạy** vì đội agent dừng giữa chừng do hết quota (HTTP 429). Chặng 1 và 2 đã qua đủ 3 cổng.
+- Đã kiểm lại thủ công sau đó: `ruff` sạch, 78/78 `tests/pace/`, 159 passed / 1 skipped ở 8 bộ hồi quy lõi.
+- Khuyến nghị: chạy review/challenge thủ công Chặng 3 (nhất là `av_fusion.py`, `turn_refiner.py`) trước khi bắt đầu Chặng 4.
+
 #### Kết quả kiểm thử / đo đạc thực tế
 - **Lint & Test tự động (trạng thái code Chặng 3 `7c57f8f`):**
 ```text
