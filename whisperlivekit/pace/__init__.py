@@ -1,1 +1,59 @@
 """PACE defense/interview multi-speaker ASR and audio-visual fusion integration package."""
+
+from whisperlivekit.pace.auth import (
+    AuthError,
+    TokenClaims,
+    canonical_json,
+    issue_gpu_token,
+    resolve_shared_secret,
+    sign_turn_final,
+    verify_gpu_token,
+)
+from whisperlivekit.pace.session_store import (
+    DefenseSession,
+    SessionAlreadyExistsError,
+    SessionNotFoundError,
+    SessionStore,
+    StudentNotFoundError,
+    StudentProfile,
+)
+from whisperlivekit.pace.voiceprint import (
+    EnrollmentError,
+    EnrollmentResult,
+    FakeSpeakerEmbedder,
+    SpeakerEmbedder,
+    WeSpeakerOnnxEmbedder,
+    cosine_similarity,
+    decode_audio_to_16k_mono,
+    enroll_student,
+    extract_speech_segments,
+    maybe_adapt_ema,
+    rms_normalize,
+)
+
+__all__ = [
+    "AuthError",
+    "DefenseSession",
+    "EnrollmentError",
+    "EnrollmentResult",
+    "FakeSpeakerEmbedder",
+    "SessionAlreadyExistsError",
+    "SessionNotFoundError",
+    "SessionStore",
+    "SpeakerEmbedder",
+    "StudentNotFoundError",
+    "StudentProfile",
+    "TokenClaims",
+    "WeSpeakerOnnxEmbedder",
+    "canonical_json",
+    "cosine_similarity",
+    "decode_audio_to_16k_mono",
+    "enroll_student",
+    "extract_speech_segments",
+    "issue_gpu_token",
+    "maybe_adapt_ema",
+    "resolve_shared_secret",
+    "rms_normalize",
+    "sign_turn_final",
+    "verify_gpu_token",
+]
