@@ -184,6 +184,19 @@ def test_av_fusion_external_noise_and_empty_enrollment_safety():
     assert len(res_empty.segments) == 1
     assert res_empty.segments[0].student_id is None
 
+    # No-embedder safety: MUST NOT drop speech as external_noise when audio was not scored
+    res_no_embedder = fusion.fuse(
+        audio_16k=noise,
+        segments=[AudioSegment(start=0.0, end=1.5)],
+        telemetry=tel_quiet_faces,
+        embedder=None,
+        enrolled_centroids=centroids,
+        student_names=names,
+    )
+    assert res_no_embedder.external_noise_segments == []
+    assert len(res_no_embedder.segments) == 1
+    assert res_no_embedder.segments[0].student_id is None
+
 
 def test_av_fusion_overlap_short_slice_and_nan_sanitization():
     embedder, centroids, names = _enrolled_pair()

@@ -613,6 +613,11 @@ class TurnRefiner:
             centroid = current_centroids.get(seg.student_id)
             if centroid is None:
                 continue
+            if seg.audio_scores:
+                max_audio_score = max(seg.audio_scores.values())
+                student_audio_score = seg.audio_scores.get(seg.student_id, 0.0)
+                if student_audio_score + 1e-9 < max_audio_score:
+                    continue
             adapted = maybe_adapt_ema(
                 centroid,
                 seg.embedding,
@@ -723,7 +728,8 @@ class TurnRefiner:
             w_end = min(max(duration_s, w_start + 0.05), max(w_start + 0.05, words[-1].end))
             segments_for_fusion = [AudioSegment(start=w_start, end=w_end)]
 
-        fusion_result = self.av_fusion.fuse(
+        fusion_result = await asyncio.to_thread(
+            self.av_fusion.fuse,
             audio_16k=audio_16k,
             segments=segments_for_fusion,
             telemetry=telemetry,

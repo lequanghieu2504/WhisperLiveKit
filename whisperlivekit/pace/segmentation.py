@@ -640,12 +640,17 @@ class SileroChangePointSegmenter:
                 speech_pad_ms=self.speech_pad_ms,
             )
 
-        cleaned: list[tuple[int, int]] = []
+        normalized: list[tuple[int, int]] = []
         for s_raw, e_raw in raw_regions:
             s = max(0, min(n_samples, int(s_raw)))
             e = max(0, min(n_samples, int(e_raw)))
             if e <= s:
                 continue
+            normalized.append((s, e))
+        normalized.sort()
+
+        cleaned: list[tuple[int, int]] = []
+        for s, e in normalized:
             if cleaned and s <= cleaned[-1][1]:
                 prev_s, prev_e = cleaned[-1]
                 cleaned[-1] = (prev_s, max(prev_e, e))

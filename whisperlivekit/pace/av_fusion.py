@@ -248,9 +248,10 @@ class AudioVisualFusion:
 
             active_lip_count = len(active_lip_ids)
 
-            # 3. External noise rejection (never triggered when enrolled_centroids is empty)
+            # 3. External noise rejection (never triggered when enrolled_centroids is empty or audio was not scored)
             if (
                 bool(enrolled_centroids)
+                and bool(audio_scores)
                 and best_audio_score < self.noise_audio_threshold
                 and any_face_visible
                 and active_lip_count == 0

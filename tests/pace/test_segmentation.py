@@ -250,3 +250,18 @@ def test_silero_segmenter_with_real_bundled_silero_vad_onnx():
     assert len(segs) >= 1
     assert all(s.duration_s > 0.0 for s in segs)
     assert all(0.0 <= s.start <= s.end <= len(clip) / float(SAMPLE_RATE) for s in segs)
+
+
+def test_silero_segmenter_sorts_unsorted_vad_regions_before_merging():
+    voice = _make_voice(3.0, f0_hz=130.0, formants=(450.0, 1300.0))
+    segmenter = SileroChangePointSegmenter(
+        embedder=None,
+        vad_fn=lambda _a: [(32000, 48000), (0, 16000)],
+        min_segment_s=0.5,
+    )
+    segs = segmenter.segment(voice)
+    assert len(segs) == 2
+    assert segs[0].start == pytest.approx(0.0)
+    assert segs[0].end == pytest.approx(1.0)
+    assert segs[1].start == pytest.approx(2.0)
+    assert segs[1].end == pytest.approx(3.0)

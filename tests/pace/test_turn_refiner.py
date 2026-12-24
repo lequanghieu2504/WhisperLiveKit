@@ -466,3 +466,21 @@ async def test_turn_refiner_controlled_ema_gates():
     adapted = session.enrolled_centroids()["s1"]
     assert not np.allclose(adapted, initial_centroid)
     assert np.linalg.norm(adapted) == pytest.approx(1.0, abs=1e-4)
+
+    # Gate 5: visual override where chosen student_id is NOT top audio match -> NO adapt
+    from whisperlivekit.pace.av_fusion import FusedSegment
+
+    initial_s2 = session.enrolled_centroids()["s2"].copy()
+    visual_override_seg = FusedSegment(
+        start=0.0,
+        end=3.0,
+        student_id="s2",
+        student_name="Bob",
+        is_overlap=False,
+        best_audio_score=0.90,
+        second_best_audio_score=0.40,
+        embedding=embedder.embed(alice_clean),
+        audio_scores={"s1": 0.90, "s2": 0.40},
+    )
+    r_ok._run_ema_adaptation([visual_override_seg], session)
+    assert np.allclose(session.enrolled_centroids()["s2"], initial_s2)
