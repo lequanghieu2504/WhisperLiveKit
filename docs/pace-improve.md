@@ -152,7 +152,8 @@
 
 #### Danh sách commit
 - `22e14b3` — *(Baseline từ `main`)* `Merge pull request #514 from marcelfromdeployhouse/feat/cohere-transcribe-2`
-- *(Đang ghi nhận sau khi commit M0 — xem commit tiếp theo trong `git log` trên `feat/improve`)*
+- `fb12bd9` — `chore(pace): setup M0 package skeleton, test deps, and tracking doc` (`pyproject.toml`, `whisperlivekit/pace/__init__.py`, `docs/pace-improve.md`)
+- *(Follow-up doc commit ngay sau `fb12bd9`: `docs(pace): record M0 setup commit SHA in tracking log`)*
 
 #### Mục complete
 - [x] `git remote -v` hiển thị `upstream` (`QuentinFuxa/WhisperLiveKit.git`, push=`no_push`) và `origin` (`lequanghieu2504/WhisperLiveKit.git`).
