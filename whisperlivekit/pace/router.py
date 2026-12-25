@@ -341,6 +341,9 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
         if not student_id:
             raise HTTPException(status_code=400, detail="Missing required field 'student_id'.")
 
+        raw_append = form.get("append") or request.query_params.get("append") or ""
+        append_mode = str(raw_append).strip().lower() in ("true", "1", "yes")
+
         try:
             store.get_student(session_id, student_id, touch=True)
         except (SessionNotFoundError, StudentNotFoundError) as exc:
@@ -363,6 +366,9 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
         student_id = raw_student_id.strip()
         if not student_id:
             raise HTTPException(status_code=400, detail="Missing required query parameter 'student_id'.")
+
+        raw_append = request.query_params.get("append") or ""
+        append_mode = str(raw_append).strip().lower() in ("true", "1", "yes")
 
         try:
             store.get_student(session_id, student_id, touch=True)
@@ -398,14 +404,43 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        store.update_student_enrollment(
-            session_id,
-            student_id,
-            result.centroid,
-            result.embeddings_count,
-            result.speech_duration_s,
-            exemplars=result.exemplars,
-        )
+        if append_mode:
+            updated_profile = store.append_student_enrollment(
+                session_id,
+                student_id,
+                result.centroid,
+                result.embeddings_count,
+                result.speech_duration_s,
+                exemplars=result.exemplars,
+            )
+            combined_centroid = updated_profile.centroid
+            total_speech_s = updated_profile.speech_duration_s
+            total_embeddings = updated_profile.embeddings_count
+            updated_similar_pairs: list[tuple[str, float]] = []
+            if combined_centroid is not None:
+                from whisperlivekit.pace.voiceprint import (
+                    SIMILAR_PAIR_THRESHOLD,
+                    cosine_similarity,
+                )
+
+                for other_id, other_c in sorted(store.get_enrolled_centroids(session_id).items()):
+                    if other_id == student_id:
+                        continue
+                    sim = cosine_similarity(combined_centroid, other_c)
+                    if sim > SIMILAR_PAIR_THRESHOLD:
+                        updated_similar_pairs.append((other_id, sim))
+        else:
+            store.update_student_enrollment(
+                session_id,
+                student_id,
+                result.centroid,
+                result.embeddings_count,
+                result.speech_duration_s,
+                exemplars=result.exemplars,
+            )
+            total_speech_s = result.speech_duration_s
+            total_embeddings = result.embeddings_count
+            updated_similar_pairs = result.similar_pairs
     except (SessionNotFoundError, StudentNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -413,8 +448,8 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
         session_id=session_id,
         student_id=student_id,
         enrolled=True,
-        speech_duration_s=result.speech_duration_s,
-        embeddings_count=result.embeddings_count,
+        speech_duration_s=total_speech_s,
+        embeddings_count=total_embeddings,
         raw_rms_dbfs=result.raw_rms_dbfs,
         noise_floor_dbfs=result.noise_floor_dbfs,
         snr_db=result.snr_db,
@@ -426,7 +461,7 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
                 student_id_b=other_id,
                 similarity=sim,
             )
-            for other_id, sim in result.similar_pairs
+            for other_id, sim in updated_similar_pairs
         ],
     )
 

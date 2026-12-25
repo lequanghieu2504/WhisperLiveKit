@@ -50,98 +50,114 @@ def _adaptive_gamma(seg: FusedSegment) -> float:
 def refine_with_in_turn_anchors(
     segments: Sequence[FusedSegment],
     student_names: dict[str, str],
+    *,
+    max_iters: int = 2,
 ) -> list[FusedSegment]:
-    """Refine uncertain non-overlap segments via leave-one-out in-turn acoustic anchors."""
+    """Refine uncertain non-overlap segments via iterative leave-one-out in-turn anchors."""
     if len(segments) < 2:
         return list(segments)
 
-    anchor_indices = [i for i, seg in enumerate(segments) if _is_anchor(seg)]
-    if len(anchor_indices) < 2:
-        return list(segments)
+    current = list(segments)
+    iters = max(1, int(max_iters))
 
-    refined: list[FusedSegment] = []
-    for k, seg in enumerate(segments):
-        margin = _audio_margin(seg)
-        eligible = (
-            not seg.is_overlap
-            and not seg.is_external_noise
-            and seg.embedding is not None
-            and seg.fusion_alpha > VISUAL_LOCK_MAX_ALPHA
-            and (margin < UNCERTAIN_MAX_MARGIN or seg.duration_s < UNCERTAIN_SHORT_DURATION_S)
-        )
-        if not eligible or seg.embedding is None:
-            refined.append(seg)
-            continue
+    for _ in range(iters):
+        anchor_indices = [i for i, seg in enumerate(current) if _is_anchor(seg)]
+        if len(anchor_indices) < 2:
+            return current
 
-        # Leave-one-out duration-weighted anchor centroids excluding segment k.
-        weighted_sum: dict[str, np.ndarray] = {}
-        weight_total: dict[str, float] = {}
-        for j in anchor_indices:
-            if j == k:
-                continue
-            other = segments[j]
-            sid = other.student_id
-            if sid is None or other.embedding is None:
-                continue
-            if other.embedding.shape != seg.embedding.shape:
-                continue
-            w = max(0.1, other.duration_s)
-            vec = l2_normalize(other.embedding)
-            if sid in weighted_sum:
-                weighted_sum[sid] = weighted_sum[sid] + w * vec
-                weight_total[sid] += w
-            else:
-                weighted_sum[sid] = w * vec
-                weight_total[sid] = w
-
-        # Require at least 2 anchored speakers so we never bias toward a single speaker.
-        if len(weighted_sum) < 2:
-            refined.append(seg)
-            continue
-
-        anchor_centroids = {
-            sid: l2_normalize(vec_sum / max(weight_total[sid], 1e-9))
-            for sid, vec_sum in weighted_sum.items()
-        }
-
-        base_scores = seg.final_scores if seg.final_scores else seg.audio_scores
-        if not base_scores:
-            refined.append(seg)
-            continue
-
-        # Require top candidates to be represented in the anchor bank when possible.
-        top_two = [sid for sid, _ in sorted(base_scores.items(), key=lambda kv: kv[1], reverse=True)[:2]]
-        if not all(sid in anchor_centroids for sid in top_two):
-            refined.append(seg)
-            continue
-
-        gamma = _adaptive_gamma(seg)
-        new_final: dict[str, float] = {}
-        for sid, base in base_scores.items():
-            if sid in anchor_centroids:
-                sim = max(0.0, cosine_similarity(seg.embedding, anchor_centroids[sid]))
-                new_final[sid] = float(max(0.0, min(1.0, (1.0 - gamma) * base + gamma * sim)))
-            else:
-                new_final[sid] = float(max(0.0, min(1.0, base)))
-
-        ranked = sorted(new_final.items(), key=lambda kv: kv[1], reverse=True)
-        best_sid, best_score = ranked[0]
-        if best_score <= 0.0:
-            refined.append(seg)
-            continue
-
-        new_conf = calibrated_confidence(new_final, best_sid, best_score)
-        refined.append(
-            replace(
-                seg,
-                student_id=best_sid,
-                student_name=student_names.get(best_sid, best_sid),
-                confidence=new_conf,
-                final_scores=new_final,
+        changed = False
+        next_pass: list[FusedSegment] = []
+        for k, seg in enumerate(current):
+            margin = _audio_margin(seg)
+            eligible = (
+                not seg.is_overlap
+                and not seg.is_external_noise
+                and seg.embedding is not None
+                and seg.fusion_alpha > VISUAL_LOCK_MAX_ALPHA
+                and (margin < UNCERTAIN_MAX_MARGIN or seg.duration_s < UNCERTAIN_SHORT_DURATION_S)
             )
-        )
+            if not eligible or seg.embedding is None:
+                next_pass.append(seg)
+                continue
 
-    return refined
+            # Leave-one-out duration-weighted anchor centroids excluding segment k.
+            weighted_sum: dict[str, np.ndarray] = {}
+            weight_total: dict[str, float] = {}
+            for j in anchor_indices:
+                if j == k:
+                    continue
+                other = current[j]
+                sid = other.student_id
+                if sid is None or other.embedding is None:
+                    continue
+                if other.embedding.shape != seg.embedding.shape:
+                    continue
+                w = max(0.1, other.duration_s)
+                vec = l2_normalize(other.embedding)
+                if sid in weighted_sum:
+                    weighted_sum[sid] = weighted_sum[sid] + w * vec
+                    weight_total[sid] += w
+                else:
+                    weighted_sum[sid] = w * vec
+                    weight_total[sid] = w
+
+            # Require at least 2 anchored speakers so we never bias toward a single speaker.
+            if len(weighted_sum) < 2:
+                next_pass.append(seg)
+                continue
+
+            anchor_centroids = {
+                sid: l2_normalize(vec_sum / max(weight_total[sid], 1e-9))
+                for sid, vec_sum in weighted_sum.items()
+            }
+
+            base_scores = seg.final_scores if seg.final_scores else seg.audio_scores
+            if not base_scores:
+                next_pass.append(seg)
+                continue
+
+            # Require top candidates to be represented in the anchor bank when possible.
+            top_two = [
+                sid
+                for sid, _ in sorted(base_scores.items(), key=lambda kv: kv[1], reverse=True)[:2]
+            ]
+            if not all(sid in anchor_centroids for sid in top_two):
+                next_pass.append(seg)
+                continue
+
+            gamma = _adaptive_gamma(seg)
+            new_final: dict[str, float] = {}
+            for sid, base in base_scores.items():
+                if sid in anchor_centroids:
+                    sim = max(0.0, cosine_similarity(seg.embedding, anchor_centroids[sid]))
+                    new_final[sid] = float(max(0.0, min(1.0, (1.0 - gamma) * base + gamma * sim)))
+                else:
+                    new_final[sid] = float(max(0.0, min(1.0, base)))
+
+            ranked = sorted(new_final.items(), key=lambda kv: kv[1], reverse=True)
+            best_sid, best_score = ranked[0]
+            if best_score <= 0.0:
+                next_pass.append(seg)
+                continue
+
+            if best_sid != seg.student_id:
+                changed = True
+            new_conf = calibrated_confidence(new_final, best_sid, best_score)
+            next_pass.append(
+                replace(
+                    seg,
+                    student_id=best_sid,
+                    student_name=student_names.get(best_sid, best_sid),
+                    confidence=new_conf,
+                    final_scores=new_final,
+                )
+            )
+
+        current = next_pass
+        if not changed:
+            break
+
+    return current
 
 
 def smooth_short_bursts(

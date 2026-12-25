@@ -11,7 +11,11 @@ from typing import Callable, Iterable, Optional, Sequence
 import numpy as np
 
 from whisperlivekit.pace.schemas import SessionResponse, StudentInput, StudentStatusResponse
-from whisperlivekit.pace.voiceprint import MAX_SESSION_EXEMPLARS, l2_normalize
+from whisperlivekit.pace.voiceprint import (
+    MAX_ENROLL_EXEMPLARS,
+    MAX_SESSION_EXEMPLARS,
+    l2_normalize,
+)
 
 
 class SessionNotFoundError(KeyError):
@@ -295,6 +299,55 @@ class SessionStore:
                 profile.session_exemplars = []
                 profile.embeddings_count = int(embeddings_count)
                 profile.speech_duration_s = float(speech_duration_s)
+                profile.enrolled = True
+                return profile
+
+    def append_student_enrollment(
+        self,
+        session_id: str,
+        student_id: str,
+        centroid: np.ndarray,
+        embeddings_count: int,
+        speech_duration_s: float,
+        exemplars: Optional[Sequence[np.ndarray]] = None,
+    ) -> StudentProfile:
+        """Incrementally append enrollment exemplars and recompute the combined centroid."""
+        with self._lock:
+            session = self.get_session(session_id, touch=True)
+            with session._lock:
+                profile = session.students.get(student_id)
+                if profile is None:
+                    raise StudentNotFoundError(
+                        f"Student {student_id!r} not found in session {session_id!r}."
+                    )
+                if not profile.enrolled or profile.centroid is None:
+                    return self.update_student_enrollment(
+                        session_id,
+                        student_id,
+                        centroid,
+                        embeddings_count,
+                        speech_duration_s,
+                        exemplars=exemplars,
+                    )
+                existing_list = (
+                    [np.asarray(e, dtype=np.float32).copy() for e in profile.exemplars]
+                    if profile.exemplars
+                    else [np.asarray(profile.centroid, dtype=np.float32).copy()]
+                )
+                incoming_list = (
+                    [np.asarray(e, dtype=np.float32).copy() for e in exemplars]
+                    if exemplars
+                    else [np.asarray(centroid, dtype=np.float32).copy()]
+                )
+                merged = [l2_normalize(v) for v in (existing_list + incoming_list) if v.size > 0]
+                if len(merged) > MAX_ENROLL_EXEMPLARS:
+                    idxs = np.linspace(0, len(merged) - 1, MAX_ENROLL_EXEMPLARS, dtype=int)
+                    merged = [merged[int(i)] for i in idxs]
+                if merged:
+                    profile.exemplars = merged
+                    profile.centroid = l2_normalize(np.mean(np.stack(merged, axis=0), axis=0))
+                profile.embeddings_count = int(profile.embeddings_count) + int(embeddings_count)
+                profile.speech_duration_s = float(profile.speech_duration_s) + float(speech_duration_s)
                 profile.enrolled = True
                 return profile
 
