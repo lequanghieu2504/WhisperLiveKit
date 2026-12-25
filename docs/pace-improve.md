@@ -602,3 +602,24 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
 |---|---:|---:|---:|---:|---:|
 | `wespeaker-voxceleb-resnet34-LM` | 8/11 (72.7%) | **11/11 (100.0%)** | 0.899 | 0.437 | 0.243 |
 | `wespeaker-voxceleb-resnet293-LM` | 8/11 (72.7%) | **11/11 (100.0%)** | 0.906 | **0.551** | **0.377** |
+
+---
+
+### Chặng 6b — Demo Hardening (Xử lý Edge Case #3, #4, #5, #6, #7)
+
+- **#3 Multi-Sample Append Enrollment & Iterative Turn-1 Anchor Refinement:**
+  - `SessionStore.append_student_enrollment(...)` + cờ `append=true` ở `POST /api/v1/pace/sessions/{id}/enroll` cho phép nhấn **`+ Bổ sung`** thu thêm mẫu giọng (giọng hỏi / vị trí khác) và tự cập nhật lại centroid + `similar_pairs`.
+  - `refine_with_in_turn_anchors(..., max_iters=2)` chạy tối đa 2 vòng leave-one-out giúp lượt 1 chưa có `session_exemplars` vẫn chuẩn hơn.
+- **#4 Unpunctuated Zero-Gap Word-Boundary Splitting & `/api/v1/pace/status`:**
+  - `TurnRefiner._split_unpunctuated_switches(...)` bắt đổi người ngay cả khi 2 SV nói nối tiếp `< 0.35s` không dấu câu bằng cách chấm embedding trái/phải tại các ranh giới từ Whisper.
+  - `GET /api/v1/pace/status` hiển thị rõ `segmenter_active` (`pyannote`/`silero`), `segmenter_fallback_reason`, `embedding_model`, `embedder_providers` (`CUDA`/`CPU`), và `embedder_ema_ms` ngay trên badge trạng thái của Voice Studio.
+- **#5 Adaptive Pass 1 Hop & `onnxruntime-gpu`:**
+  - `WeSpeakerOnnxEmbedder` theo dõi `active_providers` + `ema_embed_ms`.
+  - `TurnState._effective_vp_hop_samples()` tự giãn hop live voiceprint (`0.5s → 2.0s`) khi chạy CPU chậm (`ema_embed_ms > 60ms`), đồng thời Pass 1 sử dụng chung `score_student_prototypes` + `enrolled_exemplars`.
+  - Kaggle notebook Cell 1 tự cài `onnxruntime-gpu` khi có CUDA và Cell 4 dùng `Wespeaker/wespeaker-voxceleb-resnet293-LM`.
+- **#6 Cloudflare Quick Tunnel WS Keepalive & Pass 2 Progress:**
+  - Background `heartbeat` mỗi 15s (ngủ trước khi gửi), `ping`/`pong`, `turn_warning` khi lượt nói `>= 120s`, và `finalizing_progress` mỗi 2s khi Pass 2 chạy lâu để UI cập nhật bộ đếm trực tiếp và giữ kết nối tunnel.
+  - `live_mic_tester.html` bật `echoCancellation: true, autoGainControl: true` (kèm fallback `{ audio: true }`).
+- **#7 Room & Mic Pre-Flight Check (`POST /api/v1/pace/mic-check`) & Overlap/Noise UX:**
+  - Nút **`Kiểm tra phòng & mic (3s)`** ngay trong Voice Studio đo `RMS`, `SNR`, `clipping` và đưa khuyến nghị tiếng Việt trước giờ bảo vệ.
+  - `live_mic_tester.html` map `overlap_speakers` sang tên thật và hiển thị số đoạn ồn đã lọc (`external_noise_segments`).
