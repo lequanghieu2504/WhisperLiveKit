@@ -1,0 +1,1546 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PACE Live Mic Tester — wlk-engine</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #192234;
+      --border: #26324a;
+      --text: #e6ecf8;
+      --muted: #8ea0c0;
+      --accent: #4f8cff;
+      --accent-hover: #3b78f0;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --radius: 10px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    header h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    header .subtitle {
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .step-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+    }
+
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    input[type="text"],
+    input[type="password"],
+    select,
+    textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.88rem;
+      outline: none;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+
+    textarea {
+      min-height: 54px;
+      resize: vertical;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    button {
+      padding: 8px 13px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    button.danger {
+      background: #3a181e;
+      border-color: #6b2630;
+      color: #fecaca;
+    }
+
+    button.success {
+      background: #143624;
+      border-color: #1f6b41;
+      color: #bbf7d0;
+    }
+
+    button.recording {
+      background: #b91c1c;
+      color: #fff;
+      animation: pulse 1.2s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.5); }
+      50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .badge.ok { background: #102a1d; border-color: #1f6b41; color: #86efac; }
+    .badge.warn { background: #2f230e; border-color: #855814; color: #fde68a; }
+    .badge.err { background: #33161b; border-color: #7f2934; color: #fca5a5; }
+    .badge.info { background: #142442; border-color: #2b4f91; color: #93c5fd; }
+
+    .student-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .student-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .student-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .student-top input.sid { width: 110px; font-family: var(--mono); }
+    .student-top input.sname { flex: 1; min-width: 150px; }
+
+    .student-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      color: var(--text);
+      font-size: 0.8rem;
+      user-select: none;
+    }
+
+    .meter-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .meter-bar {
+      flex: 1;
+      height: 10px;
+      border-radius: 999px;
+      background: #0c1220;
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #22c55e, #f59e0b, #ef4444);
+      transition: width 0.06s linear;
+    }
+
+    .mono {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+
+    .live-box {
+      margin-top: 12px;
+      padding: 12px;
+      min-height: 76px;
+      border-radius: 8px;
+      background: #0c1220;
+      border: 1px solid var(--border);
+    }
+
+    .live-box .unstable {
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .stat-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+
+    .stat-label {
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .stat-value {
+      font-size: 1.15rem;
+      font-weight: 700;
+      font-family: var(--mono);
+      margin-top: 2px;
+    }
+
+    .utterances {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .utt {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+    }
+
+    .utt-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .utt-speaker {
+      font-weight: 700;
+      color: #fff;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+    }
+
+    .utt-text {
+      font-size: 0.96rem;
+      margin: 2px 0;
+    }
+
+    .utt-words {
+      margin-top: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .word-chip {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #0d1424;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.8rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      background: #0d1424;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 12px;
+    }
+
+    details {
+      background: #0c1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin-top: 10px;
+    }
+
+    details summary {
+      cursor: pointer;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    pre {
+      margin: 8px 0 0;
+      max-height: 280px;
+      overflow: auto;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #c8d6f0;
+    }
+
+    .log-box {
+      max-height: 150px;
+      overflow-y: auto;
+      background: #0a0e17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
+    .log-line { margin: 2px 0; }
+    .log-line.ok { color: #86efac; }
+    .log-line.warn { color: #fde68a; }
+    .log-line.err { color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>PACE Live Mic Tester <span class="badge info">wlk-engine</span></h1>
+        <div class="subtitle">Test trực tiếp bằng micro của bạn trọn bộ luồng PACE thật: Enroll Voiceprint → Pass 1 Live → Pass 2 Refine + Fluency + HMAC</div>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span id="healthBadge" class="badge">Health: chưa kiểm tra</span>
+        <span id="sessionBadge" class="badge">Session: chưa tạo</span>
+      </div>
+    </header>
+
+    <!-- Panel 1: Connection & Auth -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title"><span class="step-badge">1</span> Kết nối Server &amp; Tạo Phiên PACE</h2>
+        <span id="authModeBadge" class="badge">Auth: dev-no-auth</span>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          Server URL (Kaggle Cloudflare Tunnel hoặc Local)
+          <input id="serverUrl" type="text" value="http://127.0.0.1:8000" placeholder="https://xxxx.trycloudflare.com" />
+        </label>
+        <label class="field">
+          Shared Secret (để trống nếu chạy <code>--pace-dev-no-auth</code>)
+          <input id="sharedSecret" type="password" placeholder="Tùy chọn: PACE_GPU_SHARED_SECRET" />
+        </label>
+        <label class="field">
+          Ngôn ngữ mặc định
+          <select id="language">
+            <option value="vi" selected>vi (Tiếng Việt)</option>
+            <option value="en">en (English)</option>
+            <option value="auto">auto (Tự nhận diện)</option>
+          </select>
+        </label>
+        <label class="field">
+          Thuật ngữ chuyên ngành (<code>domain_terms</code>, cách nhau dấu phẩy)
+          <input id="domainTerms" type="text" value="WhisperLiveKit, WeSpeaker, FastAPI, PostgreSQL, OrderFlow" />
+        </label>
+      </div>
+      <div class="btn-row">
+        <button id="btnHealth">Check /health</button>
+        <button id="btnCreateSession" class="primary">Tạo Session PACE</button>
+        <button id="btnRefreshSession" disabled>Sync Session</button>
+        <button id="btnCopyInvite" disabled>Copy Link Mời Bạn</button>
+        <button id="btnDeleteSession" class="danger" disabled>Xóa Session</button>
+        <span id="sessionIdText" class="mono" style="color:var(--muted);"></span>
+      </div>
+      <div class="btn-row" style="margin-top:8px;">
+        <input id="joinSessionId" type="text" placeholder="Hoặc dán session_id để vào chung phiên với bạn..." style="max-width:360px;" />
+        <button id="btnJoinSession">Vào Session có sẵn</button>
+      </div>
+    </section>
+
+    <!-- Panel 2: Multi-Student Enrollment -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title"><span class="step-badge">2</span> Enroll Giọng Nói Bằng Micro (tối thiểu 3.0s lời nói sạch)</h2>
+        <button id="btnAddStudent">+ Thêm sinh viên</button>
+      </div>
+      <div id="studentList" class="student-list"></div>
+      <div class="meter-wrap">
+        <span class="mono" style="width:92px;">Enroll Mic:</span>
+        <div class="meter-bar"><div id="enrollMeter" class="meter-fill"></div></div>
+        <span id="enrollStatus" class="mono" style="min-width:140px; text-align:right; color:var(--muted);">Sẵn sàng</span>
+      </div>
+    </section>
+
+    <!-- Panel 3: Live 2-Pass Defense Turn -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title"><span class="step-badge">3</span> Chạy Lượt Bảo Vệ 2-Pass Qua WebSocket (<code>100ms PCM + 10fps telemetry</code>)</h2>
+        <span id="wsBadge" class="badge">WS: idle</span>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          Câu hỏi hội đồng (<code>question</code> — bơm ngữ cảnh ASR)
+          <textarea id="questionInput">Em hãy trình bày kiến trúc hệ thống và cách xử lý khi cổng thanh toán timeout?</textarea>
+        </label>
+        <label class="field">
+          Ngữ cảnh bổ sung (<code>extra_context</code>)
+          <textarea id="extraContextInput">Live mic test từ trình duyệt.</textarea>
+        </label>
+      </div>
+      <div class="grid-3" style="margin-top:10px;">
+        <label class="field">
+          Chế độ Visual Telemetry (10fps)
+          <select id="telemetryMode">
+            <option value="off" selected>Tắt camera (chỉ Audio, alpha = 1.0)</option>
+            <option value="auto_mic">Auto theo năng lượng Mic (cho sv đang bật Lip)</option>
+            <option value="manual">Thủ công theo checkbox Cam/Lip từng sinh viên</option>
+          </select>
+        </label>
+        <label class="field">
+          Thời gian lượt / Frame đã gửi
+          <div class="mono" style="padding:9px 10px; border-radius:7px; background:var(--surface-2); border:1px solid var(--border);">
+            <span id="turnClock">0.0s</span> | PCM: <span id="pcmCount">0</span> | Tel: <span id="telCount">0</span>
+          </div>
+        </label>
+        <label class="field">
+          Âm lượng Micro Realtime
+          <div class="meter-bar" style="height:34px; border-radius:7px;"><div id="turnMeter" class="meter-fill"></div></div>
+        </label>
+      </div>
+      <div class="btn-row">
+        <button id="btnStartTurn" class="success" disabled>Start Turn &amp; Bật Mic</button>
+        <button id="btnEndTurn" class="primary" disabled>End Turn (Chạy Pass 2)</button>
+        <button id="btnCancelTurn" class="danger" disabled>Cancel Turn</button>
+      </div>
+
+      <div class="live-box">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <span class="badge info">Pass 1 Live Update</span>
+          <span id="liveSpeakerInfo" class="mono" style="color:var(--muted);">—</span>
+        </div>
+        <div id="liveText" style="min-height:28px; font-size:0.95rem;">
+          <span style="color:var(--muted);">Chưa có dữ liệu streaming...</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel 4: Pass 2 Results & Fluency -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title"><span class="step-badge">4</span> Kết Quả Pass 2 (<code>turn_final</code>) &amp; Chỉ Số Lưu Loát Chặng 4</h2>
+        <span id="sigBadge" class="badge">Signature: —</span>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">Pass 2 Latency</div><div id="statPass2" class="stat-value">—</div></div>
+        <div class="stat-card"><div class="stat-label">Duration</div><div id="statDur" class="stat-value">—</div></div>
+        <div class="stat-card"><div class="stat-label">Response Latency</div><div id="statRespLat" class="stat-value">—</div></div>
+        <div class="stat-card"><div class="stat-label">Overlap (s)</div><div id="statOverlap" class="stat-value">—</div></div>
+        <div class="stat-card"><div class="stat-label">External Noise</div><div id="statNoise" class="stat-value">—</div></div>
+        <div class="stat-card"><div class="stat-label">Silent Students</div><div id="statSilent" class="stat-value" style="font-size:0.88rem;">—</div></div>
+      </div>
+
+      <h3 style="margin:8px 0 6px; font-size:0.9rem;">Transcript sau Pass 2 &amp; Audio-Visual Fusion</h3>
+      <div id="utterancesBox" class="utterances">
+        <div style="color:var(--muted); font-size:0.85rem;">Chưa có lượt nào hoàn tất.</div>
+      </div>
+
+      <h3 style="margin:8px 0 6px; font-size:0.9rem;">Bảng chỉ số giao tiếp từng sinh viên (Chặng 4)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Sinh viên</th>
+              <th>Thời lượng</th>
+              <th>Share</th>
+              <th>WPM</th>
+              <th>Artic. WPM</th>
+              <th>Pauses (Long)</th>
+              <th>Fillers</th>
+              <th>Hesitations</th>
+              <th>Energy dB</th>
+              <th>Eye Contact</th>
+              <th>Lip Eng.</th>
+            </tr>
+          </thead>
+          <tbody id="metricsBody">
+            <tr><td colspan="11" style="color:var(--muted);">Chưa có dữ liệu.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <details>
+        <summary>Xem JSON gốc <code>turn_final</code> <button id="btnCopyJson" type="button" style="padding:2px 8px; font-size:0.72rem; margin-left:8px;">Copy JSON</button></summary>
+        <pre id="rawJson">(trống)</pre>
+      </details>
+
+      <h3 style="margin:14px 0 6px; font-size:0.85rem; color:var(--muted);">Event Log</h3>
+      <div id="logBox" class="log-box"></div>
+    </section>
+  </div>
+
+  <script>
+    "use strict";
+
+    const TARGET_SR = 16000;
+    const CHUNK_SAMPLES = 1600; // 100ms @ 16kHz -> 3200 bytes s16le mono
+    const SPEAKER_COLORS = ["#4f8cff", "#22c55e", "#f59e0b", "#ec4899", "#a855f7", "#14b8a6", "#f97316"];
+
+    const state = {
+      sessionId: null,
+      students: [
+        { student_id: "sv-1", student_name: "An (Bạn)", enrolled: false, info: null, camOn: true, activeLip: true },
+        { student_id: "sv-2", student_name: "Bình (Người 2)", enrolled: false, info: null, camOn: true, activeLip: false },
+      ],
+      enrollRec: null,   // { sid, stream, ctx, src, proc, chunks, startTs, timer }
+      ws: null,
+      turnActive: false,
+      turnId: null,
+      turnMic: null,     // { stream, ctx, src, proc, pending, startTs, clockTimer, telTimer, lastRms, pcmCount, telCount }
+      lastTurnFinal: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function log(msg, level = "") {
+      const box = $("logBox");
+      const line = document.createElement("div");
+      line.className = "log-line " + level;
+      const ts = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+      line.textContent = `[${ts}] ${msg}`;
+      box.appendChild(line);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function baseUrl() {
+      return $("serverUrl").value.trim().replace(/\/+$/, "");
+    }
+
+    function sharedSecret() {
+      return $("sharedSecret").value.trim();
+    }
+
+    function toWsUrl(httpUrl, path, token) {
+      const u = new URL(httpUrl);
+      u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+      u.pathname = path;
+      u.search = token ? `token=${encodeURIComponent(token)}` : "";
+      return u.toString();
+    }
+
+    function updateAuthBadge() {
+      const sec = sharedSecret();
+      const b = $("authModeBadge");
+      if (sec) {
+        b.textContent = "Auth: HS256 JWT (HMAC-SHA256)";
+        b.className = "badge ok";
+      } else {
+        b.textContent = "Auth: dev-no-auth";
+        b.className = "badge warn";
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Web Crypto HS256 JWT & canonical-JSON HMAC-SHA256 verification
+    // -----------------------------------------------------------------------
+
+    function bytesToB64Url(bytes) {
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function bytesToHex(bytes) {
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    async function hmacSha256Bytes(secret, message) {
+      const enc = new TextEncoder();
+      const key = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(secret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+      return new Uint8Array(sig);
+    }
+
+    async function issueJwtIfNeeded(scope = "pace:session pace:enroll pace:tts", bindSessionId = null) {
+      const secret = sharedSecret();
+      if (!secret) return null;
+      const enc = new TextEncoder();
+      const headerB64 = bytesToB64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+      const claims = {
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        scope,
+        sub: "pace-live-mic-tester",
+      };
+      if (bindSessionId) claims.session_id = bindSessionId;
+      const payloadB64 = bytesToB64Url(enc.encode(JSON.stringify(claims)));
+      const signingInput = `${headerB64}.${payloadB64}`;
+      const sigBytes = await hmacSha256Bytes(secret, signingInput);
+      return `${signingInput}.${bytesToB64Url(sigBytes)}`;
+    }
+
+    function canonicalizeValue(val) {
+      if (Array.isArray(val)) return val.map(canonicalizeValue);
+      if (val && typeof val === "object") {
+        const sorted = {};
+        for (const k of Object.keys(val).sort()) {
+          sorted[k] = canonicalizeValue(val[k]);
+        }
+        return sorted;
+      }
+      return val;
+    }
+
+    function canonicalJson(obj) {
+      return JSON.stringify(canonicalizeValue(obj));
+    }
+
+    async function verifyTurnFinalSignature(turnFinal) {
+      const secret = sharedSecret();
+      const sig = String(turnFinal.signature || "");
+      if (!secret) {
+        return { ok: true, label: sig === "dev-no-auth" ? "dev-no-auth" : `unverified (${sig.slice(0, 12)})`, cls: "warn" };
+      }
+      const expectedBytes = await hmacSha256Bytes(secret, canonicalJson(turnFinal.payload || {}));
+      const expectedHex = bytesToHex(expectedBytes);
+      if (expectedHex === sig.toLowerCase()) {
+        return { ok: true, label: "HMAC Verified", cls: "ok" };
+      }
+      return { ok: false, label: "Signature Mismatch!", cls: "err" };
+    }
+
+    // -----------------------------------------------------------------------
+    // Audio Resampling & WAV 16kHz PCM_16 Encoding
+    // -----------------------------------------------------------------------
+
+    function resampleTo16k(input, inputRate) {
+      if (inputRate === TARGET_SR) return input.slice();
+      const ratio = inputRate / TARGET_SR;
+      const outLen = Math.max(1, Math.round(input.length / ratio));
+      const out = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const srcIdx = i * ratio;
+        const lo = Math.floor(srcIdx);
+        const hi = Math.min(input.length - 1, lo + 1);
+        const frac = srcIdx - lo;
+        out[i] = input[lo] * (1 - frac) + input[hi] * frac;
+      }
+      return out;
+    }
+
+    function computeRms(samples) {
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      return Math.sqrt(sum / Math.max(1, samples.length));
+    }
+
+    function floatToS16leBytes(samples) {
+      const buf = new ArrayBuffer(samples.length * 2);
+      const view = new DataView(buf);
+      for (let i = 0; i < samples.length; i++) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(i * 2, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+      }
+      return buf;
+    }
+
+    function encodeWav16k(samples) {
+      const pcmBuf = floatToS16leBytes(samples);
+      const wavBuf = new ArrayBuffer(44 + pcmBuf.byteLength);
+      const v = new DataView(wavBuf);
+      const writeStr = (off, str) => {
+        for (let i = 0; i < str.length; i++) v.setUint8(off + i, str.charCodeAt(i));
+      };
+      writeStr(0, "RIFF");
+      v.setUint32(4, 36 + pcmBuf.byteLength, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true); // PCM
+      v.setUint16(22, 1, true); // mono
+      v.setUint32(24, TARGET_SR, true);
+      v.setUint32(28, TARGET_SR * 2, true);
+      v.setUint16(32, 2, true);
+      v.setUint16(34, 16, true);
+      writeStr(36, "data");
+      v.setUint32(40, pcmBuf.byteLength, true);
+      new Uint8Array(wavBuf, 44).set(new Uint8Array(pcmBuf));
+      return new Blob([wavBuf], { type: "audio/wav" });
+    }
+
+    function concatFloat32(chunks) {
+      let total = 0;
+      for (const c of chunks) total += c.length;
+      const out = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    }
+
+    async function releaseMic(rec) {
+      if (!rec) return;
+      try { if (rec.timer) clearInterval(rec.timer); } catch (_) {}
+      try { if (rec.clockTimer) clearInterval(rec.clockTimer); } catch (_) {}
+      try { if (rec.telTimer) clearInterval(rec.telTimer); } catch (_) {}
+      try { if (rec.proc) { rec.proc.onaudioprocess = null; rec.proc.disconnect(); } } catch (_) {}
+      try { if (rec.src) rec.src.disconnect(); } catch (_) {}
+      try { if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      try { if (rec.ctx && rec.ctx.state !== "closed") await rec.ctx.close(); } catch (_) {}
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel 1: Health & Session CRUD
+    // -----------------------------------------------------------------------
+
+    async function checkHealth() {
+      const url = `${baseUrl()}/health`;
+      try {
+        const t0 = performance.now();
+        const res = await fetch(url);
+        const ms = (performance.now() - t0).toFixed(0);
+        if (res.ok) {
+          $("healthBadge").textContent = `Health: OK (${ms}ms)`;
+          $("healthBadge").className = "badge ok";
+          log(`Health OK (${res.status}) trong ${ms}ms: ${url}`, "ok");
+        } else {
+          $("healthBadge").textContent = `Health: HTTP ${res.status}`;
+          $("healthBadge").className = "badge err";
+          log(`Health lỗi HTTP ${res.status}: ${url}`, "err");
+        }
+      } catch (err) {
+        $("healthBadge").textContent = "Health: unreachable";
+        $("healthBadge").className = "badge err";
+        log(`Không kết nối được ${url}: ${err.message}`, "err");
+      }
+    }
+
+    function applySessionData(data) {
+      const prevById = new Map(state.students.map((s) => [s.student_id, s]));
+      state.sessionId = data.session_id;
+      if (data.language) $("language").value = data.language;
+      if (Array.isArray(data.domain_terms)) $("domainTerms").value = data.domain_terms.join(", ");
+      state.students = (data.students || []).map((s, idx) => {
+        const prev = prevById.get(s.student_id);
+        return {
+          student_id: s.student_id,
+          student_name: s.student_name,
+          enrolled: Boolean(s.enrolled),
+          info: s.enrolled
+            ? {
+                speech_duration_s: s.speech_duration_s ?? 0,
+                embeddings_count: s.embeddings_count ?? 0,
+                snr_db: prev?.info?.snr_db ?? "n/a",
+                quality_warnings: prev?.info?.quality_warnings ?? [],
+                similar_pairs: prev?.info?.similar_pairs ?? [],
+              }
+            : null,
+          camOn: prev ? prev.camOn : true,
+          activeLip: prev ? prev.activeLip : idx === 0,
+        };
+      });
+      $("sessionBadge").textContent = `Session: ${state.sessionId.slice(0, 12)}…`;
+      $("sessionBadge").className = "badge ok";
+      $("sessionIdText").textContent = state.sessionId;
+      $("joinSessionId").value = state.sessionId;
+      $("btnCreateSession").disabled = true;
+      $("btnRefreshSession").disabled = false;
+      $("btnCopyInvite").disabled = false;
+      $("btnDeleteSession").disabled = false;
+      $("btnStartTurn").disabled = false;
+      renderStudents();
+    }
+
+    async function joinSession(targetId = null) {
+      const sid = (targetId !== null ? targetId : $("joinSessionId").value).trim();
+      if (!sid) {
+        log("Nhập session_id cần vào trước.", "warn");
+        return;
+      }
+      const token = await issueJwtIfNeeded("pace:session", sid);
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      try {
+        const res = await fetch(`${baseUrl()}/api/v1/pace/sessions/${encodeURIComponent(sid)}`, { headers });
+        const text = await res.text();
+        if (!res.ok) {
+          log(`Không vào được session ${sid} (HTTP ${res.status}): ${text}`, "err");
+          return;
+        }
+        const data = JSON.parse(text);
+        applySessionData(data);
+        const enrolledCount = state.students.filter((s) => s.enrolled).length;
+        log(`Đã đồng bộ session ${sid} (${enrolledCount}/${state.students.length} sinh viên đã enroll).`, "ok");
+      } catch (err) {
+        log(`Lỗi kết nối session ${sid}: ${err.message}`, "err");
+      }
+    }
+
+    async function refreshSession() {
+      if (!state.sessionId) return;
+      await joinSession(state.sessionId);
+    }
+
+    async function copyInviteLink() {
+      if (!state.sessionId) return;
+      const inviteUrl = `${baseUrl()}/api/v1/pace/tester?session_id=${encodeURIComponent(state.sessionId)}`;
+      try {
+        await navigator.clipboard.writeText(inviteUrl);
+        log(`Đã copy link mời bạn (không kèm secret): ${inviteUrl}`, "ok");
+      } catch (_) {
+        log(`Link mời bạn: ${inviteUrl}`, "warn");
+      }
+    }
+
+    async function createSession() {
+      const studentsPayload = state.students
+        .filter((s) => s.student_id.trim() && s.student_name.trim())
+        .map((s) => ({ student_id: s.student_id.trim(), student_name: s.student_name.trim() }));
+      if (!studentsPayload.length) {
+        log("Cần ít nhất 1 sinh viên có ID và Tên.", "err");
+        return;
+      }
+      const domainTerms = $("domainTerms").value
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const token = await issueJwtIfNeeded("pace:session pace:enroll pace:tts");
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      try {
+        const res = await fetch(`${baseUrl()}/api/v1/pace/sessions`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            students: studentsPayload,
+            domain_terms: domainTerms,
+            language: $("language").value,
+          }),
+        });
+        const text = await res.text();
+        if (!res.ok) {
+          log(`Tạo session lỗi HTTP ${res.status}: ${text}`, "err");
+          return;
+        }
+        const data = JSON.parse(text);
+        applySessionData(data);
+        log(`Đã tạo session ${state.sessionId} (${studentsPayload.length} sinh viên).`, "ok");
+      } catch (err) {
+        log(`Lỗi tạo session: ${err.message}`, "err");
+      }
+    }
+
+    async function deleteSession() {
+      if (!state.sessionId) return;
+      await cancelTurn();
+      const sid = state.sessionId;
+      const token = await issueJwtIfNeeded("pace:session", sid);
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      try {
+        const res = await fetch(`${baseUrl()}/api/v1/pace/sessions/${encodeURIComponent(sid)}`, {
+          method: "DELETE",
+          headers,
+        });
+        log(`DELETE session ${sid}: HTTP ${res.status}`, res.ok ? "ok" : "warn");
+      } catch (err) {
+        log(`Lỗi xóa session: ${err.message}`, "warn");
+      }
+      state.sessionId = null;
+      state.students.forEach((s) => { s.enrolled = false; s.info = null; });
+      $("sessionBadge").textContent = "Session: chưa tạo";
+      $("sessionBadge").className = "badge";
+      $("sessionIdText").textContent = "";
+      $("btnCreateSession").disabled = false;
+      $("btnRefreshSession").disabled = true;
+      $("btnCopyInvite").disabled = true;
+      $("btnDeleteSession").disabled = true;
+      $("btnStartTurn").disabled = true;
+      renderStudents();
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel 2: Students & Live Mic Enrollment
+    // -----------------------------------------------------------------------
+
+    function speakerColor(sid) {
+      const idx = state.students.findIndex((s) => s.student_id === sid);
+      return SPEAKER_COLORS[(idx >= 0 ? idx : 0) % SPEAKER_COLORS.length];
+    }
+
+    function renderStudents() {
+      const list = $("studentList");
+      list.innerHTML = "";
+      const sessionLocked = Boolean(state.sessionId);
+
+      state.students.forEach((s, idx) => {
+        const card = document.createElement("div");
+        card.className = "student-card";
+
+        const isRecThis = state.enrollRec && state.enrollRec.sid === s.student_id;
+        const enrollBadge = s.enrolled
+          ? `<span class="badge ok">Đã enroll (${(s.info?.speech_duration_s ?? 0).toFixed(1)}s, SNR ${s.info?.snr_db ?? "n/a"}dB)</span>`
+          : `<span class="badge">Chưa enroll</span>`;
+
+        const warnText = s.info?.quality_warnings?.length
+          ? `<span class="badge warn">Warn: ${escapeHtml(s.info.quality_warnings.join(", "))}</span>`
+          : "";
+        const simText = s.info?.similar_pairs?.length
+          ? `<span class="badge warn">Giọng gần: ${s.info.similar_pairs.map((p) => `${p.student_id_b} (${p.similarity.toFixed(2)})`).join(", ")}</span>`
+          : "";
+
+        card.innerHTML = `
+          <div class="student-top">
+            <span class="utt-speaker" style="background:${SPEAKER_COLORS[idx % SPEAKER_COLORS.length]}">${idx + 1}</span>
+            <input class="sid" type="text" value="${escapeHtml(s.student_id)}" ${sessionLocked ? "disabled" : ""} />
+            <input class="sname" type="text" value="${escapeHtml(s.student_name)}" ${sessionLocked ? "disabled" : ""} />
+            ${enrollBadge}
+            <button class="btn-enroll ${isRecThis ? "recording" : ""}" ${!sessionLocked || (state.enrollRec && !isRecThis) || state.turnActive ? "disabled" : ""}>
+              ${isRecThis ? "Dừng &amp; Upload Enroll" : "Ghi âm Enroll (5.5s)"}
+            </button>
+            ${!sessionLocked && state.students.length > 1 ? `<button class="btn-remove danger" style="padding:6px 10px;">Xóa</button>` : ""}
+          </div>
+          <div class="student-meta">
+            <label class="toggle"><input type="checkbox" class="chk-cam" ${s.camOn ? "checked" : ""} /> Cam ON</label>
+            <label class="toggle"><input type="checkbox" class="chk-lip" ${s.activeLip ? "checked" : ""} /> Active Lip (đang nói)</label>
+            ${warnText}
+            ${simText}
+          </div>
+        `;
+
+        card.querySelector(".sid").addEventListener("input", (e) => { s.student_id = e.target.value; });
+        card.querySelector(".sname").addEventListener("input", (e) => { s.student_name = e.target.value; });
+        card.querySelector(".chk-cam").addEventListener("change", (e) => { s.camOn = e.target.checked; });
+        card.querySelector(".chk-lip").addEventListener("change", (e) => { s.activeLip = e.target.checked; });
+
+        const btnRemove = card.querySelector(".btn-remove");
+        if (btnRemove) {
+          btnRemove.addEventListener("click", () => {
+            state.students.splice(idx, 1);
+            renderStudents();
+          });
+        }
+
+        card.querySelector(".btn-enroll").addEventListener("click", () => {
+          if (state.enrollRec && state.enrollRec.sid === s.student_id) {
+            stopAndUploadEnroll();
+          } else {
+            startEnrollRecording(s.student_id);
+          }
+        });
+
+        list.appendChild(card);
+      });
+    }
+
+    async function startEnrollRecording(studentId) {
+      if (!state.sessionId) {
+        log("Hãy tạo Session trước khi enroll.", "warn");
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+        });
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const chunks = [];
+        const startTs = performance.now();
+
+        proc.onaudioprocess = (ev) => {
+          const mono = ev.inputBuffer.getChannelData(0);
+          const ds = resampleTo16k(mono, ctx.sampleRate);
+          chunks.push(ds);
+          const rms = computeRms(ds);
+          $("enrollMeter").style.width = `${Math.min(100, rms * 380).toFixed(0)}%`;
+        };
+        src.connect(proc);
+        proc.connect(ctx.destination);
+
+        const rec = { sid: studentId, stream, ctx, src, proc, chunks, startTs, timer: null };
+        rec.timer = setInterval(() => {
+          const elapsed = (performance.now() - startTs) / 1000;
+          $("enrollStatus").textContent = `Đang ghi ${studentId}: ${elapsed.toFixed(1)}s / 5.5s`;
+          if (elapsed >= 5.5) stopAndUploadEnroll();
+        }, 100);
+
+        state.enrollRec = rec;
+        renderStudents();
+        log(`Bắt đầu ghi âm enroll cho ${studentId} — hãy nói bình thường trong 5.5 giây...`, "ok");
+      } catch (err) {
+        log(`Không mở được micro: ${err.message}`, "err");
+      }
+    }
+
+    async function stopAndUploadEnroll() {
+      const rec = state.enrollRec;
+      if (!rec) return;
+      state.enrollRec = null;
+      await releaseMic(rec);
+      $("enrollMeter").style.width = "0%";
+      $("enrollStatus").textContent = `Đang upload ${rec.sid}…`;
+      renderStudents();
+
+      const samples = concatFloat32(rec.chunks);
+      const durS = samples.length / TARGET_SR;
+      const wavBlob = encodeWav16k(samples);
+      log(`Upload enroll ${rec.sid}: ${durS.toFixed(2)}s (${(wavBlob.size / 1024).toFixed(1)} KB WAV)`);
+
+      const form = new FormData();
+      form.append("student_id", rec.sid);
+      form.append("file", wavBlob, `${rec.sid}.wav`);
+
+      const token = await issueJwtIfNeeded("pace:session pace:enroll", state.sessionId);
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+      try {
+        const res = await fetch(`${baseUrl()}/api/v1/pace/sessions/${encodeURIComponent(state.sessionId)}/enroll`, {
+          method: "POST",
+          headers,
+          body: form,
+        });
+        const text = await res.text();
+        if (!res.ok) {
+          $("enrollStatus").textContent = "Enroll thất bại";
+          log(`Enroll ${rec.sid} bị từ chối HTTP ${res.status}: ${text}`, "err");
+          return;
+        }
+        const data = JSON.parse(text);
+        const st = state.students.find((s) => s.student_id === rec.sid);
+        if (st) {
+          st.enrolled = Boolean(data.enrolled);
+          st.info = data;
+        }
+        $("enrollStatus").textContent = `Enroll ${rec.sid} OK!`;
+        log(`Enroll ${rec.sid} thành công: speech=${data.speech_duration_s.toFixed(2)}s, emb=${data.embeddings_count}, snr=${data.snr_db}dB`, "ok");
+        renderStudents();
+      } catch (err) {
+        $("enrollStatus").textContent = "Lỗi mạng";
+        log(`Lỗi upload enroll ${rec.sid}: ${err.message}`, "err");
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel 3: Live 2-Pass Defense Turn over WebSocket
+    // -----------------------------------------------------------------------
+
+    function buildTelemetryFrame(tMs, lastRms) {
+      const mode = $("telemetryMode").value;
+      const faces = state.students.map((s) => {
+        if (mode === "off") {
+          return { student_id: s.student_id, face_visible: false, lip_modulation: 0.0, gaze_forward: false };
+        }
+        const visible = Boolean(s.camOn);
+        let lip = 0.0;
+        if (visible && s.activeLip) {
+          lip = mode === "auto_mic" ? Math.min(0.95, Math.max(0.05, lastRms * 5.0)) : 0.85;
+        } else if (visible) {
+          lip = 0.02;
+        }
+        return {
+          student_id: s.student_id,
+          face_visible: visible,
+          lip_modulation: Number(lip.toFixed(3)),
+          gaze_forward: visible ? 0.9 : 0.0,
+        };
+      });
+      return { type: "visual_telemetry", t_ms: Math.max(0, Math.round(tMs)), faces };
+    }
+
+    async function ensureWsConnected() {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) return state.ws;
+      const token = await issueJwtIfNeeded("pace:session", state.sessionId);
+      const wsUrl = toWsUrl(baseUrl(), `/api/v1/pace/sessions/${encodeURIComponent(state.sessionId)}/ws`, token);
+      log(`Kết nối WebSocket: ${wsUrl.replace(/token=[^&]+/, "token=<REDACTED>")}`);
+      $("wsBadge").textContent = "WS: connecting…";
+      $("wsBadge").className = "badge warn";
+
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+
+      await new Promise((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("WebSocket connection failed"));
+      });
+
+      ws.onmessage = async (ev) => {
+        if (typeof ev.data !== "string") return;
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { return; }
+
+        if (msg.type === "live_update") {
+          const spk = msg.speaker_name || msg.speaker_id || "—";
+          const conf = typeof msg.confidence === "number" ? msg.confidence.toFixed(2) : "0.00";
+          $("liveSpeakerInfo").textContent = `Speaker: ${spk} (conf ${conf})`;
+          $("liveText").innerHTML = `${escapeHtml(msg.text || "")} <span class="unstable">${escapeHtml(msg.unstable_text || "")}</span>`;
+        } else if (msg.type === "turn_final") {
+          $("wsBadge").textContent = "WS: connected (Pass 2 done)";
+          $("wsBadge").className = "badge ok";
+          state.turnActive = false;
+          updateTurnButtons();
+          renderStudents();
+          await renderTurnFinal(msg);
+        } else if (msg.type === "error") {
+          log(`WS Error [${msg.code}]: ${msg.detail}`, "err");
+        }
+      };
+
+      ws.onclose = (ev) => {
+        log(`WS đã đóng (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`, ev.code === 1000 ? "" : "warn");
+        if (state.ws === ws) state.ws = null;
+        $("wsBadge").textContent = "WS: closed";
+        $("wsBadge").className = "badge";
+      };
+
+      state.ws = ws;
+      $("wsBadge").textContent = "WS: connected";
+      $("wsBadge").className = "badge ok";
+      return ws;
+    }
+
+    function updateTurnButtons() {
+      $("btnStartTurn").disabled = !state.sessionId || state.turnActive;
+      $("btnEndTurn").disabled = !state.turnActive;
+      $("btnCancelTurn").disabled = !state.turnActive;
+    }
+
+    async function startTurn() {
+      if (!state.sessionId) return;
+      try {
+        const ws = await ensureWsConnected();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+        });
+        const turnId = `turn-${Date.now()}`;
+        state.turnId = turnId;
+        state.turnActive = true;
+        updateTurnButtons();
+        renderStudents();
+
+        $("liveText").innerHTML = `<span style="color:var(--muted);">Đang lắng nghe… hãy nói vào micro!</span>`;
+        $("liveSpeakerInfo").textContent = "—";
+
+        ws.send(JSON.stringify({
+          type: "start_turn",
+          turn_id: turnId,
+          question: $("questionInput").value.trim(),
+          extra_context: $("extraContextInput").value.trim(),
+          language: $("language").value,
+        }));
+
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const startTs = performance.now();
+        const mic = {
+          stream, ctx, src, proc,
+          pending: new Float32Array(0),
+          startTs,
+          lastRms: 0,
+          pcmCount: 0,
+          telCount: 0,
+          clockTimer: null,
+          telTimer: null,
+        };
+
+        proc.onaudioprocess = (ev) => {
+          if (!state.turnActive || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+          const mono = ev.inputBuffer.getChannelData(0);
+          const ds = resampleTo16k(mono, ctx.sampleRate);
+          mic.lastRms = computeRms(ds);
+          $("turnMeter").style.width = `${Math.min(100, mic.lastRms * 380).toFixed(0)}%`;
+
+          const merged = new Float32Array(mic.pending.length + ds.length);
+          merged.set(mic.pending, 0);
+          merged.set(ds, mic.pending.length);
+          let off = 0;
+          while (off + CHUNK_SAMPLES <= merged.length) {
+            const slice = merged.subarray(off, off + CHUNK_SAMPLES);
+            state.ws.send(floatToS16leBytes(slice));
+            mic.pcmCount += 1;
+            off += CHUNK_SAMPLES;
+          }
+          mic.pending = merged.slice(off);
+        };
+
+        src.connect(proc);
+        proc.connect(ctx.destination);
+
+        mic.clockTimer = setInterval(() => {
+          $("turnClock").textContent = `${((performance.now() - startTs) / 1000).toFixed(1)}s`;
+          $("pcmCount").textContent = String(mic.pcmCount);
+          $("telCount").textContent = String(mic.telCount);
+        }, 120);
+
+        mic.telTimer = setInterval(() => {
+          if (!state.turnActive || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+          const tMs = performance.now() - startTs;
+          state.ws.send(JSON.stringify(buildTelemetryFrame(tMs, mic.lastRms)));
+          mic.telCount += 1;
+        }, 100); // 10fps
+
+        state.turnMic = mic;
+        log(`Bắt đầu lượt ${turnId} — hãy nói vào micro rồi bấm "End Turn (Chạy Pass 2)".`, "ok");
+      } catch (err) {
+        state.turnActive = false;
+        updateTurnButtons();
+        renderStudents();
+        log(`Không bắt đầu được turn: ${err.message}`, "err");
+      }
+    }
+
+    async function endTurn() {
+      if (!state.turnActive) return;
+      const mic = state.turnMic;
+      state.turnMic = null;
+      if (mic) {
+        // Flush tail samples before stopping
+        if (mic.pending.length > 0 && state.ws && state.ws.readyState === WebSocket.OPEN) {
+          state.ws.send(floatToS16leBytes(mic.pending));
+          mic.pcmCount += 1;
+        }
+        await releaseMic(mic);
+      }
+      $("turnMeter").style.width = "0%";
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        $("wsBadge").textContent = "WS: running Pass 2…";
+        $("wsBadge").className = "badge warn";
+        state.ws.send(JSON.stringify({ type: "end_turn", turn_id: state.turnId }));
+        log(`Đã gửi end_turn (${state.turnId}), đang chờ Pass 2 turn_final…`);
+      }
+      $("btnEndTurn").disabled = true;
+      $("btnCancelTurn").disabled = true;
+    }
+
+    async function cancelTurn() {
+      const mic = state.turnMic;
+      state.turnMic = null;
+      await releaseMic(mic);
+      $("turnMeter").style.width = "0%";
+      if (state.turnActive && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "cancel_turn", turn_id: state.turnId }));
+        log(`Đã hủy lượt ${state.turnId}.`, "warn");
+      }
+      state.turnActive = false;
+      updateTurnButtons();
+      renderStudents();
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel 4: Render Pass 2 Results & Chặng 4 Fluency Metrics
+    // -----------------------------------------------------------------------
+
+    async function renderTurnFinal(turnFinal) {
+      state.lastTurnFinal = turnFinal;
+      const p = turnFinal.payload || {};
+      const sigRes = await verifyTurnFinalSignature(turnFinal);
+      $("sigBadge").textContent = `Signature: ${sigRes.label}`;
+      $("sigBadge").className = `badge ${sigRes.cls}`;
+
+      $("statPass2").textContent = `${Number(p.pass2_latency_ms || 0).toFixed(0)}ms`;
+      $("statDur").textContent = `${Number(p.duration_s || 0).toFixed(2)}s`;
+      $("statRespLat").textContent = `${Number(p.response_latency_s || 0).toFixed(2)}s`;
+      $("statOverlap").textContent = `${Number(p.overlap_duration_s || 0).toFixed(2)}s`;
+      $("statNoise").textContent = String((p.external_noise_segments || []).length);
+      $("statSilent").textContent = (p.silent_students || []).length ? p.silent_students.join(", ") : "không";
+
+      // Utterances
+      const uBox = $("utterancesBox");
+      const utts = p.utterances || [];
+      if (!utts.length) {
+        uBox.innerHTML = `<div style="color:var(--muted); font-size:0.85rem;">Không có phát ngôn nào được nhận diện.</div>`;
+      } else {
+        uBox.innerHTML = "";
+        utts.forEach((u) => {
+          const color = speakerColor(u.student_id);
+          const el = document.createElement("div");
+          el.className = "utt";
+          el.style.borderLeftColor = color;
+          const ovl = u.is_overlap ? `<span class="badge err">OVERLAP: ${escapeHtml((u.overlap_speakers || []).join(", "))}</span>` : "";
+          const wordsHtml = (u.words || []).map((w) =>
+            `<span class="word-chip" title="${w.start.toFixed(2)}..${w.end.toFixed(2)}s (p=${w.prob.toFixed(2)})">${escapeHtml(w.word)}</span>`
+          ).join("");
+          el.innerHTML = `
+            <div class="utt-head">
+              <span class="utt-speaker" style="background:${color}">${escapeHtml(u.student_name || u.student_id || "unknown")}</span>
+              <span class="mono">[${Number(u.start).toFixed(2)}..${Number(u.end).toFixed(2)}s]</span>
+              <span class="mono">alpha=${u.fusion_alpha}</span>
+              <span class="mono">conf=${Number(u.confidence).toFixed(2)}</span>
+              ${ovl}
+            </div>
+            <div class="utt-text">${escapeHtml(u.text)}</div>
+            ${wordsHtml ? `<div class="utt-words">${wordsHtml}</div>` : ""}
+          `;
+          uBox.appendChild(el);
+        });
+      }
+
+      // Metrics table
+      const tbody = $("metricsBody");
+      const entries = Object.entries(p.student_metrics || {});
+      if (!entries.length) {
+        tbody.innerHTML = `<tr><td colspan="11" style="color:var(--muted);">Không có dữ liệu.</td></tr>`;
+      } else {
+        tbody.innerHTML = entries.map(([sid, m]) => {
+          const fmt = (v, d = 2) => (v === null || v === undefined) ? "—" : Number(v).toFixed(d);
+          return `
+            <tr>
+              <td><strong>${escapeHtml(m.student_name || sid)}</strong></td>
+              <td class="mono">${fmt(m.speaking_duration_s)}s</td>
+              <td class="mono">${fmt((m.share_ratio || 0) * 100, 0)}%</td>
+              <td class="mono">${fmt(m.wpm, 1)}</td>
+              <td class="mono">${fmt(m.articulation_wpm, 1)}</td>
+              <td class="mono">${m.pause_count ?? 0} (${m.long_pause_count ?? 0})</td>
+              <td class="mono">${m.filler_count ?? 0}</td>
+              <td class="mono">${m.voiced_hesitation_count ?? 0}</td>
+              <td class="mono">${m.energy_db_mean == null ? "—" : `${fmt(m.energy_db_mean, 1)}`}</td>
+              <td class="mono">${m.eye_contact_ratio == null ? "—" : `${fmt(m.eye_contact_ratio * 100, 0)}%`}</td>
+              <td class="mono">${m.lip_engagement == null ? "—" : fmt(m.lip_engagement, 2)}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      $("rawJson").textContent = JSON.stringify(turnFinal, null, 2);
+      log(`Nhận turn_final! utterances=${utts.length}, pass2=${Number(p.pass2_latency_ms || 0).toFixed(1)}ms, sig=${sigRes.label}`, sigRes.ok ? "ok" : "err");
+    }
+
+    // -----------------------------------------------------------------------
+    // Wire Events
+    // -----------------------------------------------------------------------
+
+    $("sharedSecret").addEventListener("input", updateAuthBadge);
+    $("btnHealth").addEventListener("click", checkHealth);
+    $("btnCreateSession").addEventListener("click", createSession);
+    $("btnJoinSession").addEventListener("click", () => joinSession());
+    $("btnRefreshSession").addEventListener("click", refreshSession);
+    $("btnCopyInvite").addEventListener("click", copyInviteLink);
+    $("btnDeleteSession").addEventListener("click", deleteSession);
+    $("btnAddStudent").addEventListener("click", () => {
+      if (state.sessionId) {
+        log("Hãy xóa session hiện tại trước khi thêm sinh viên mới.", "warn");
+        return;
+      }
+      const next = state.students.length + 1;
+      state.students.push({
+        student_id: `sv-${next}`,
+        student_name: `Sinh viên ${next}`,
+        enrolled: false,
+        info: null,
+        camOn: true,
+        activeLip: false,
+      });
+      renderStudents();
+    });
+    $("btnStartTurn").addEventListener("click", startTurn);
+    $("btnEndTurn").addEventListener("click", endTurn);
+    $("btnCancelTurn").addEventListener("click", cancelTurn);
+    $("btnCopyJson").addEventListener("click", async () => {
+      if (!state.lastTurnFinal) return;
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(state.lastTurnFinal, null, 2));
+        log("Đã copy JSON turn_final vào clipboard.", "ok");
+      } catch (err) {
+        log(`Không copy được: ${err.message}`, "warn");
+      }
+    });
+
+    updateAuthBadge();
+    renderStudents();
+
+    if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+      $("serverUrl").value = window.location.origin;
+      log(`Tự động điền Server URL từ trình duyệt: ${window.location.origin}`, "ok");
+      checkHealth();
+    } else {
+      log("Sẵn sàng! Dán link https://xxxx.trycloudflare.com của Kaggle rồi bấm 'Check /health' -> 'Tạo Session PACE'.");
+    }
+
+    const initialParams = new URLSearchParams(window.location.search);
+    const initialSessionId = initialParams.get("session_id");
+    if (initialSessionId) {
+      $("joinSessionId").value = initialSessionId;
+      log(`Phát hiện session_id trong URL: ${initialSessionId} — đang tự động kết nối...`);
+      joinSession(initialSessionId);
+    }
+  </script>
+</body>
+</html>

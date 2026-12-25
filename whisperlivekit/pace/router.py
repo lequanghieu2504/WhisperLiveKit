@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 
@@ -71,6 +72,15 @@ _MIME_TO_FORMAT = {
 }
 
 pace_router = APIRouter(prefix="/api/v1/pace", tags=["pace"])
+_TESTER_HTML_PATH = Path(__file__).resolve().parent / "live_mic_tester.html"
+
+
+@pace_router.get("/tester", response_class=HTMLResponse, include_in_schema=False)
+async def pace_live_mic_tester() -> HTMLResponse:
+    """Serve the built-in zero-dependency PACE live-mic browser tester."""
+    if not _TESTER_HTML_PATH.is_file():
+        raise HTTPException(status_code=404, detail="PACE live mic tester HTML is missing.")
+    return HTMLResponse(_TESTER_HTML_PATH.read_text(encoding="utf-8"))
 
 
 def _get_config(connection: Request | WebSocket) -> WhisperLiveKitConfig:
