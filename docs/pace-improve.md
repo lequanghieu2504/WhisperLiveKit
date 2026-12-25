@@ -554,3 +554,18 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
 | `pace_2pass_audio_only` | ok | 85.7% | 0.0% | 100.0% | 0.0% | 74.8% | 390.7 | 399.0 | 5-speaker capable |
 | `pace_2pass_av_fusion` | ok | 100.0% | 100.0% | 100.0% | 0.0% | 54.7% | 382.3 | 383.9 | 5-speaker capable |
 ```
+
+### Quyết định kiến trúc TTS — Chọn Azure AI Speech Neural TTS (Top 1)
+
+- **Lý do chọn Azure AI Speech trên `PACE-BE` (.NET 9) thay vì mặc định self-host `vieneu-tts`:**
+  1. **Giải phóng 100% VRAM máy GPU** cho `wlk-engine` (`faster-whisper large-v3` + `pyannote/segmentation-3.0` + `WeSpeaker`).
+  2. **Viseme events chính chủ** trả kèm luồng audio để avatar giảng viên trên `PACE-FE` nhép miệng khớp khẩu hình thật (thay vì ước lượng theo biên độ âm lượng).
+  3. **SSML song ngữ Việt–Anh** (`<lang xml:lang="en-US">...</lang>`) giúp đọc tự nhiên các thuật ngữ CNTT (*JWT, PostgreSQL, microservice, race condition*) không bị ngọng.
+  4. **Tận dụng Azure for Students** (\$100 credit) và đồng bộ trực tiếp với stack `PACE-BE` (.NET 9).
+- **Cấu hình 3 giọng hội đồng đề xuất (SSML):**
+  - Giảng viên 1: `vi-VN-NamMinhNeural` (mặc định: `rate="0%"`, `pitch="0%"`).
+  - Giảng viên 2: `vi-VN-HoaiMyNeural` (mặc định: `rate="0%"`, `pitch="0%"`).
+  - Giảng viên 3: biến thể `vi-VN-NamMinhNeural` (hoặc `vi-VN-HoaiMyNeural`) tinh chỉnh `pitch="-6%"` / `rate="-4%"` để phân biệt rõ sắc thái hội đồng.
+- **Triển khai Docker Compose (`compose.pace.yml`):**
+  - Mặc định `docker compose -f compose.pace.yml --env-file .env.pace up --build -d` chỉ chạy container `wlk-engine` (`depends_on` đã gỡ, `PACE_TTS_URL` mặc định rỗng).
+  - Profile tùy chọn `--profile vieneu` vẫn được giữ lại nếu sau này muốn tự host `vieneu-tts` hoặc proxy OpenAI-compatible TTS qua `/api/v1/tts/stream`.

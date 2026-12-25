@@ -1,7 +1,14 @@
-# PACE GPU Media Plane (1 GPU server, 2 isolated containers: wlk-engine + vieneu-tts)
-# Usage:
+# PACE GPU Media Plane
+# Default: runs wlk-engine standalone on the GPU box (100% VRAM for Whisper large-v3 + pyannote + WeSpeaker).
+# TTS + Viseme lip-sync runs on PACE-BE (.NET 9) via Azure AI Speech Neural TTS.
+# Optional: pass `--profile vieneu` to start the self-hosted VieNeu-TTS sidecar container.
+#
+# Usage (default — wlk-engine only):
 #   cp .env.pace.example .env.pace   # fill PACE_GPU_SHARED_SECRET, HF_TOKEN, etc.
 #   docker compose -f compose.pace.yml --env-file .env.pace up --build -d
+#
+# Usage (optional self-hosted VieNeu-TTS):
+#   docker compose -f compose.pace.yml --env-file .env.pace --profile vieneu up --build -d
 
 services:
   wlk-engine:
@@ -20,11 +27,8 @@ services:
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
       - PACE_GPU_SHARED_SECRET=${PACE_GPU_SHARED_SECRET:?Set PACE_GPU_SHARED_SECRET in .env.pace}
-      - PACE_TTS_URL=http://vieneu-tts:8002
+      - PACE_TTS_URL=${PACE_TTS_URL:-}
       - PACE_TTS_API_KEY=${PACE_TTS_API_KEY:-}
-    depends_on:
-      vieneu-tts:
-        condition: service_started
     networks:
       - pace-net
     command:
@@ -46,8 +50,6 @@ services:
       - ${PACE_SEGMENTATION_BACKEND:-auto}
       - --pace-embedding-model
       - ${PACE_EMBEDDING_MODEL:-onnx-community/wespeaker-voxceleb-resnet34-LM}
-      - --pace-tts-url
-      - http://vieneu-tts:8002
       - --pace-tts-model
       - ${PACE_TTS_MODEL:-vieneu-v3-turbo}
       - --pace-tts-source-rate
@@ -64,6 +66,7 @@ services:
       retries: 3
 
   vieneu-tts:
+    profiles: ["vieneu"]
     image: ${VIENEU_TTS_IMAGE:-vieneu-tts:v3-turbo}
     restart: unless-stopped
     gpus: all
