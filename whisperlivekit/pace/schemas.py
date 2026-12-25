@@ -163,16 +163,69 @@ class TurnUtterance(BaseModel):
     words: list[WordTimestamp] = Field(default_factory=list)
 
 
+class PauseEvent(BaseModel):
+    """Detected intra-speaker pause interval inside a student's turn."""
+
+    start: float
+    end: float
+    duration_s: float
+    is_long: bool = False
+
+
+class FillerEvent(BaseModel):
+    """Text-level filler phrase or immediate word repetition."""
+
+    text: str
+    start: float
+    end: float
+    source: Literal["text", "repetition"] = "text"
+
+
+class VoicedHesitationEvent(BaseModel):
+    """Audio-level hesitation from VAD-vs-ASR gap or stretched short word."""
+
+    start: float
+    end: float
+    duration_s: float
+    reason: Literal["untranscribed_vad", "stretched_word"] = "untranscribed_vad"
+
+
 class StudentMetrics(BaseModel):
-    """Per-student turn metrics (extensible in Stage 4 via ``extra='allow'``)."""
+    """Per-student turn metrics (Chặng 3 baseline + Chặng 4 delivery metrics)."""
 
     model_config = ConfigDict(extra="allow")
 
+    student_name: Optional[str] = None
     speaking_duration_s: float = 0.0
+    share_ratio: float = 0.0
     utterance_count: int = 0
     word_count: int = 0
     overlap_count: int = 0
     avg_confidence: float = 0.0
+    wpm: float = 0.0
+    articulation_wpm: float = 0.0
+    pause_count: int = 0
+    long_pause_count: int = 0
+    total_pause_s: float = 0.0
+    longest_pause_s: float = 0.0
+    pauses: list[PauseEvent] = Field(default_factory=list)
+    filler_count: int = 0
+    fillers: list[FillerEvent] = Field(default_factory=list)
+    voiced_hesitation_count: int = 0
+    voiced_hesitations: list[VoicedHesitationEvent] = Field(default_factory=list)
+    energy_db_mean: Optional[float] = None
+    energy_db_std: Optional[float] = None
+    eye_contact_ratio: Optional[float] = None
+    lip_engagement: Optional[float] = None
+
+
+class TtsStreamRequest(BaseModel):
+    """Request payload for ``POST /api/v1/tts/stream``."""
+
+    text: str = Field(..., min_length=1, max_length=2000)
+    voice: str = Field(default="Thiện Minh", min_length=1, max_length=100)
+    model: Optional[str] = None
+    speed: Optional[float] = Field(default=None, ge=0.5, le=2.0)
 
 
 class ExternalNoiseSegment(BaseModel):

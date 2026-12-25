@@ -14,6 +14,10 @@ from whisperlivekit.pace.av_fusion import (
     FusedSegment,
     FusionResult,
 )
+from whisperlivekit.pace.fluency_metrics import (
+    compute_response_latency_s,
+    compute_turn_metrics,
+)
 from whisperlivekit.pace.live_turn import (
     TurnPhase,
     TurnState,
@@ -76,6 +80,8 @@ __all__ = [
     "WeSpeakerOnnxEmbedder",
     "build_turn_prompt",
     "canonical_json",
+    "compute_response_latency_s",
+    "compute_turn_metrics",
     "cosine_similarity",
     "create_segmenter",
     "decode_audio_to_16k_mono",

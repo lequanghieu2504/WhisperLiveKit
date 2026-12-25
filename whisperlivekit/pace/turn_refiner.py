@@ -18,6 +18,7 @@ import numpy as np
 from whisperlivekit.config import WhisperLiveKitConfig
 from whisperlivekit.pace.auth import sign_turn_final
 from whisperlivekit.pace.av_fusion import AudioVisualFusion, FusedSegment
+from whisperlivekit.pace.fluency_metrics import compute_response_latency_s, compute_turn_metrics
 from whisperlivekit.pace.live_turn import TurnState
 from whisperlivekit.pace.schemas import (
     ExternalNoiseSegment,
@@ -689,7 +690,12 @@ class TurnRefiner:
 
         # Empty / ultra-short fast-path (< 400 samples = < 25ms @ 16kHz)
         if audio_16k.size < 400:
-            student_metrics, silent_students = self._compute_metrics_and_silent(session, ())
+            student_metrics, silent_students = compute_turn_metrics(
+                session=session,
+                utterances=(),
+                audio_16k=audio_16k,
+                turn_duration_s=duration_s,
+            )
             pass2_ms = round(_finite_float((time.perf_counter() - t0) * 1000.0, low=0.0), 2)
             payload = TurnFinalPayload(
                 session_id=turn_state.session_id,
@@ -765,7 +771,24 @@ class TurnRefiner:
         # Run controlled EMA adaptation on pre-smoothing clean single-speaker fused segments
         self._run_ema_adaptation(fusion_result.segments, session)
 
-        student_metrics, silent_students = self._compute_metrics_and_silent(session, utterances)
+        first_speech_offset = (
+            turn_state.first_speech_at - turn_state.started_at
+            if turn_state.first_speech_at is not None
+            else None
+        )
+        response_latency_s = compute_response_latency_s(
+            first_speech_offset,
+            utterances=utterances,
+            vad_segments=raw_segments,
+        )
+        student_metrics, silent_students = compute_turn_metrics(
+            session=session,
+            utterances=utterances,
+            audio_16k=audio_16k,
+            vad_segments=raw_segments,
+            telemetry=telemetry,
+            turn_duration_s=duration_s,
+        )
         pass2_ms = round(_finite_float((time.perf_counter() - t0) * 1000.0, low=0.0), 2)
 
         payload = TurnFinalPayload(
