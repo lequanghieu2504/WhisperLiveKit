@@ -30,7 +30,7 @@ from whisperlivekit.pace.session_store import DefenseSession
 from whisperlivekit.pace.voiceprint import (
     SAMPLE_RATE,
     SpeakerEmbedder,
-    cosine_similarity,
+    score_student_prototypes,
 )
 from whisperlivekit.session_asr_proxy import (
     MAX_SESSION_CONTEXT_CHARS,
@@ -558,20 +558,29 @@ class TurnState:
             else:
                 self.unstable_text = unstable
 
+    def _effective_vp_hop_samples(self) -> int:
+        ema_ms = getattr(self.embedder, "ema_embed_ms", None)
+        if ema_ms is None or not math.isfinite(float(ema_ms)) or float(ema_ms) <= 60.0:
+            return LIVE_VP_HOP_SAMPLES
+        hop_s = min(2.0, max(0.5, (float(ema_ms) / 1000.0) * 6.5))
+        return int(round(hop_s * SAMPLE_RATE))
+
     def _run_voiceprint_step(
         self,
         window: np.ndarray,
         enrolled_centroids: dict[str, np.ndarray],
         student_names: dict[str, str],
         telemetry_snapshot: Optional[Sequence[VisualTelemetrySample]] = None,
+        exemplars: Optional[dict[str, Sequence[np.ndarray]]] = None,
     ) -> Optional[tuple[str, str, float]]:
         assert self.embedder is not None
         emb = self.embedder.embed(window)
         snapshot = telemetry_snapshot if telemetry_snapshot is not None else self._snapshot_visual_telemetry()
+        ex_map = exemplars or {}
         best_id: Optional[str] = None
         best_score = -1.0
         for sid, centroid in enrolled_centroids.items():
-            audio_sim = max(0.0, cosine_similarity(emb, centroid))
+            audio_sim = max(0.0, score_student_prototypes(emb, centroid, ex_map.get(sid, ())))
             lip = self._recent_lip_modulation(sid, samples=snapshot)
             lip_boost = min(MAX_LIP_BOOST, 0.05 * lip) if lip > 0.0 else 0.0
             score = _finite_float(audio_sim + lip_boost, default=0.0, low=0.0, high=1.0)
@@ -624,8 +633,9 @@ class TurnState:
         if self.embedder is None or not centroids:
             return False, None, centroids
         hop_elapsed = total_samples - self._last_vp_sample_count
+        effective_hop = self._effective_vp_hop_samples()
         if (
-            total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= LIVE_VP_HOP_SAMPLES
+            total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= effective_hop
         ) or (
             self._last_vp_sample_count == 0
             and self.first_speech_at is not None
@@ -690,8 +700,9 @@ class TurnState:
         vp_ready = False
         if self.embedder is not None and session.enrolled_centroids():
             hop_elapsed = total_samples - self._last_vp_sample_count
+            effective_hop = self._effective_vp_hop_samples()
             vp_ready = (
-                (total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= LIVE_VP_HOP_SAMPLES)
+                (total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= effective_hop)
                 or (
                     self._last_vp_sample_count == 0
                     and self.first_speech_at is not None
@@ -729,6 +740,7 @@ class TurnState:
                     centroids,
                     session.student_names(),
                     telemetry_snapshot,
+                    session.enrolled_exemplars(),
                 )
             )
 
@@ -780,6 +792,7 @@ class TurnState:
                     centroids,
                     session.student_names(),
                     telemetry_snapshot,
+                    session.enrolled_exemplars(),
                 )
             )
 

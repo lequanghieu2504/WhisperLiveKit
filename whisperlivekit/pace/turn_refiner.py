@@ -30,6 +30,7 @@ from whisperlivekit.pace.schemas import (
 )
 from whisperlivekit.pace.segmentation import (
     AudioSegment,
+    PyannoteSegmenter,
     SileroChangePointSegmenter,
     TurnSegmenter,
     create_segmenter,
@@ -44,6 +45,7 @@ from whisperlivekit.pace.voiceprint import (
     EMA_MIN_DURATION_S,
     SAMPLE_RATE,
     SpeakerEmbedder,
+    cosine_similarity,
     maybe_adapt_ema,
 )
 from whisperlivekit.timed_objects import PUNCTUATION_MARKS
@@ -139,11 +141,15 @@ class TurnRefiner:
             if config is not None
             else "auto"
         )
-        self.segmenter: TurnSegmenter = (
-            segmenter
-            if segmenter is not None
-            else create_segmenter(backend=backend, embedder=embedder)
-        )
+        self.segmenter_configured: str = str(backend)
+        self.last_segmenter_fallback_reason: Optional[str] = None
+        if segmenter is not None:
+            self.segmenter: TurnSegmenter = segmenter
+        else:
+            self.segmenter = create_segmenter(backend=backend, embedder=embedder)
+            if backend == "auto" and getattr(self.segmenter, "name", "") != "pyannote":
+                ok, reason = PyannoteSegmenter.is_available()
+                self.last_segmenter_fallback_reason = reason if not ok else "fallback_to_silero"
         self.av_fusion: AudioVisualFusion = av_fusion if av_fusion is not None else AudioVisualFusion()
         self.whisper_model = whisper_model
         self.asr_fn = asr_fn
@@ -544,11 +550,129 @@ class TurnRefiner:
             )
         return refined
 
+    @classmethod
+    def _split_unpunctuated_switches(
+        cls,
+        segments: Sequence[AudioSegment],
+        words: Sequence[WordTimestamp],
+        audio_16k: np.ndarray,
+        embedder: Optional[SpeakerEmbedder],
+        enrolled_centroids: dict[str, np.ndarray],
+        duration_s: float,
+        *,
+        min_seg_s: float = 2.2,
+        min_half_s: float = 0.9,
+        min_acoustic_dist: float = 0.45,
+        min_margin: float = 0.08,
+        max_depth: int = 1,
+    ) -> list[AudioSegment]:
+        if (
+            not segments
+            or not words
+            or embedder is None
+            or len(enrolled_centroids) < 2
+            or audio_16k.size < 400
+        ):
+            return list(segments)
+
+        def _score_slice(start_s: float, end_s: float) -> Optional[tuple[np.ndarray, str, float]]:
+            s_i = max(0, min(audio_16k.size, int(round(start_s * SAMPLE_RATE))))
+            e_i = max(s_i, min(audio_16k.size, int(round(end_s * SAMPLE_RATE))))
+            sl = audio_16k[s_i:e_i]
+            if sl.size < 400:
+                return None
+            rms = float(np.sqrt(np.mean(np.square(sl, dtype=np.float64))))
+            if not math.isfinite(rms) or rms < 1e-6:
+                return None
+            emb = embedder.embed(sl)
+            ranked = sorted(
+                ((sid, cosine_similarity(emb, c)) for sid, c in enrolled_centroids.items()),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )
+            if len(ranked) < 2:
+                return None
+            return emb, ranked[0][0], float(ranked[0][1] - ranked[1][1])
+
+        def _recurse(seg: AudioSegment, depth: int) -> list[AudioSegment]:
+            if seg.is_overlap or seg.duration_s < min_seg_s:
+                return [seg]
+            seg_words = [
+                w for w in words if seg.start <= 0.5 * (w.start + w.end) <= seg.end
+            ]
+            if len(seg_words) < 4:
+                return [seg]
+
+            raw_cuts: list[float] = []
+            for idx in range(len(seg_words) - 1):
+                cur_w = seg_words[idx]
+                nxt_w = seg_words[idx + 1]
+                cut_t = min(max(cur_w.end, 0.5 * (cur_w.end + nxt_w.start)), nxt_w.start)
+                if (cut_t - seg.start) >= min_half_s and (seg.end - cut_t) >= min_half_s:
+                    raw_cuts.append(max(0.0, min(duration_s, cut_t)))
+            if not raw_cuts:
+                return [seg]
+
+            if len(raw_cuts) > 10:
+                idxs = np.linspace(0, len(raw_cuts) - 1, 10, dtype=int)
+                candidates = [raw_cuts[int(i)] for i in idxs]
+            else:
+                candidates = raw_cuts
+
+            best_cut: Optional[float] = None
+            best_score = -1.0
+            for cut_t in candidates:
+                left = _score_slice(seg.start, cut_t)
+                right = _score_slice(cut_t, seg.end)
+                if left is None or right is None:
+                    continue
+                emb_l, spk_l, margin_l = left
+                emb_r, spk_r, margin_r = right
+                if spk_l == spk_r:
+                    continue
+                dist = 1.0 - cosine_similarity(emb_l, emb_r)
+                if dist < min_acoustic_dist or margin_l < min_margin or margin_r < min_margin:
+                    continue
+                score = dist + 0.5 * (margin_l + margin_r)
+                if score > best_score:
+                    best_score = score
+                    best_cut = cut_t
+
+            if best_cut is None:
+                return [seg]
+
+            left_seg = AudioSegment(
+                start=seg.start,
+                end=best_cut,
+                is_overlap=False,
+                speaker_label=seg.speaker_label,
+                confidence=seg.confidence,
+            )
+            right_seg = AudioSegment(
+                start=best_cut,
+                end=seg.end,
+                is_overlap=False,
+                speaker_label=seg.speaker_label,
+                confidence=seg.confidence,
+            )
+            if depth < max_depth:
+                out: list[AudioSegment] = []
+                out.extend(_recurse(left_seg, depth + 1) if left_seg.duration_s >= 2.6 else [left_seg])
+                out.extend(_recurse(right_seg, depth + 1) if right_seg.duration_s >= 2.6 else [right_seg])
+                return out
+            return [left_seg, right_seg]
+
+        result: list[AudioSegment] = []
+        for s in segments:
+            result.extend(_recurse(s, 0))
+        return result
+
     def _run_segmentation_sync(self, audio_16k: np.ndarray) -> list[AudioSegment]:
         try:
             return self.segmenter.segment(audio_16k, sample_rate=SAMPLE_RATE)
         except Exception as exc:
             if getattr(self.segmenter, "name", "") == "pyannote":
+                self.last_segmenter_fallback_reason = f"pyannote runtime error: {type(exc).__name__}: {exc}"
                 logger.warning(
                     "Pyannote segmentation failed at runtime (%s); falling back to SileroChangePointSegmenter",
                     exc,
@@ -891,6 +1015,16 @@ class TurnRefiner:
                 words,
                 duration_s,
             )
+            if self.embedder is not None and len(centroids) >= 2:
+                segments_for_fusion = await asyncio.to_thread(
+                    self._split_unpunctuated_switches,
+                    segments_for_fusion,
+                    words,
+                    audio_16k,
+                    self.embedder,
+                    centroids,
+                    duration_s,
+                )
 
         fusion_result = await asyncio.to_thread(
             self.av_fusion.fuse,

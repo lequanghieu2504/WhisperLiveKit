@@ -40,6 +40,7 @@ from whisperlivekit.pace.voiceprint import (
     EnrollmentError,
     SpeakerEmbedder,
     WeSpeakerOnnxEmbedder,
+    analyze_mic_check,
     decode_audio_to_16k_mono,
     enroll_student,
 )
@@ -81,6 +82,82 @@ async def pace_live_mic_tester() -> HTMLResponse:
     if not _TESTER_HTML_PATH.is_file():
         raise HTTPException(status_code=404, detail="PACE live mic tester HTML is missing.")
     return HTMLResponse(_TESTER_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@pace_router.get("/status")
+async def pace_runtime_status(request: Request) -> dict[str, Any]:
+    """Expose non-secret runtime diagnostics (active segmenter, embedder providers, latency)."""
+    cfg = _get_config(request)
+    state = getattr(getattr(request, "app", None), "state", None)
+    refiner = getattr(state, "pace_turn_refiner", None) if state is not None else None
+    embedder = getattr(state, "pace_embedder", None) if state is not None else None
+    store = getattr(state, "pace_session_store", None) if state is not None else None
+    seg_active = (
+        getattr(getattr(refiner, "segmenter", None), "name", None)
+        if refiner is not None
+        else None
+    )
+    seg_fallback = (
+        getattr(refiner, "last_segmenter_fallback_reason", None)
+        if refiner is not None
+        else None
+    )
+    emb_providers = list(getattr(embedder, "active_providers", []) or []) if embedder is not None else []
+    emb_ema_raw = getattr(embedder, "ema_embed_ms", None) if embedder is not None else None
+    emb_ema_ms = round(float(emb_ema_raw), 2) if isinstance(emb_ema_raw, (int, float)) else None
+    return {
+        "status": "ok",
+        "asr_model": getattr(cfg, "model_size", None),
+        "segmenter_configured": getattr(cfg, "pace_segmentation_backend", "auto"),
+        "segmenter_active": seg_active,
+        "segmenter_fallback_reason": seg_fallback,
+        "embedding_model": getattr(cfg, "pace_embedding_model", None),
+        "embedder_providers": emb_providers,
+        "embedder_ema_ms": emb_ema_ms,
+        "active_sessions": store.count() if isinstance(store, SessionStore) else 0,
+    }
+
+
+@pace_router.post("/mic-check")
+async def pace_mic_check(request: Request) -> dict[str, Any]:
+    """Quick 3s room/microphone SNR, RMS, and clipping diagnostic pre-flight check."""
+    cfg = _get_config(request)
+    _verify_http_auth(
+        request,
+        cfg,
+        required_scopes=("pace:session", "pace:enroll"),
+    )
+    content_type = request.headers.get("content-type") or ""
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if mime.startswith("multipart/form-data"):
+        form = await request.form()
+        upload = form.get("file")
+        if not isinstance(upload, UploadFile) and not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Missing required multipart 'file'.")
+        raw_fmt = form.get("format") or request.query_params.get("format")
+        explicit_fmt = raw_fmt if isinstance(raw_fmt, str) else None
+        format_hint = _infer_format_hint(
+            explicit_fmt,
+            filename=getattr(upload, "filename", None),
+            content_type=getattr(upload, "content_type", None),
+        )
+        raw_bytes = await _read_upload_limited(upload, MAX_ENROLL_UPLOAD_BYTES)
+    else:
+        explicit_fmt = request.query_params.get("format")
+        format_hint = _infer_format_hint(explicit_fmt, content_type=content_type)
+        raw_bytes = await _read_raw_body_limited(request, MAX_ENROLL_UPLOAD_BYTES)
+
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Mic check audio payload is empty.")
+    try:
+        audio_16k = await asyncio.to_thread(
+            decode_audio_to_16k_mono,
+            raw_bytes,
+            format_hint=format_hint,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await asyncio.to_thread(analyze_mic_check, audio_16k)
 
 
 def _get_config(connection: Request | WebSocket) -> WhisperLiveKitConfig:

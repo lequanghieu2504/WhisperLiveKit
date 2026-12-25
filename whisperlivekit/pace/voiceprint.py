@@ -7,8 +7,9 @@ import math
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Callable, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 import torch
@@ -114,6 +115,8 @@ class WeSpeakerOnnxEmbedder:
         self._input_name: Optional[str] = None
         self._output_name: Optional[str] = None
         self._expects_waveform: bool = False
+        self.active_providers: list[str] = []
+        self.ema_embed_ms: Optional[float] = None
 
     def _select_providers(self) -> list[str]:
         import onnxruntime as ort
@@ -190,6 +193,14 @@ class WeSpeakerOnnxEmbedder:
             self._expects_waveform = len(inp.shape) == 2
             if len(out.shape) >= 2 and isinstance(out.shape[-1], int) and out.shape[-1] > 0:
                 self.dim = int(out.shape[-1])
+            get_providers = getattr(sess, "get_providers", None)
+            if callable(get_providers):
+                try:
+                    self.active_providers = list(get_providers())
+                except Exception:
+                    self.active_providers = list(providers)
+            else:
+                self.active_providers = list(providers)
             self._session = sess
 
     @staticmethod
@@ -227,7 +238,13 @@ class WeSpeakerOnnxEmbedder:
         else:
             model_input = self.extract_fbank(arr)
 
+        t0 = time.perf_counter()
         outputs = self._session.run([self._output_name], {self._input_name: model_input})
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if self.ema_embed_ms is None:
+            self.ema_embed_ms = elapsed_ms
+        else:
+            self.ema_embed_ms = 0.7 * self.ema_embed_ms + 0.3 * elapsed_ms
         emb = np.asarray(outputs[0], dtype=np.float32)
         if emb.ndim > 1:
             emb = emb[0]
@@ -705,3 +722,88 @@ def maybe_adapt_ema(
     incoming = l2_normalize(new_emb_arr)
     updated = (1.0 - alpha) * base + alpha * incoming
     return l2_normalize(updated)
+
+
+def analyze_mic_check(
+    audio_16k: np.ndarray,
+    *,
+    vad_fn: Optional[Callable[[np.ndarray], list[tuple[int, int]]]] = None,
+) -> dict[str, Any]:
+    """Quick room/mic pre-flight diagnostics returning RMS, SNR, clipping, status, and advice."""
+    raw = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if raw.size == 0:
+        return {
+            "status": "too_quiet",
+            "speech_duration_s": 0.0,
+            "raw_rms_dbfs": -120.0,
+            "noise_floor_dbfs": None,
+            "snr_db": None,
+            "clipping_ratio": 0.0,
+            "advice": "Chưa thu được tín hiệu micro — hãy kiểm tra quyền truy cập mic.",
+        }
+    if not np.all(np.isfinite(raw)):
+        raw = np.nan_to_num(raw, nan=0.0, posinf=1.0, neginf=-1.0)
+
+    clipping_ratio = float(np.mean(np.abs(raw) >= 0.99))
+    raw_segments = vad_fn(raw) if vad_fn is not None else extract_speech_segments(raw, sample_rate=SAMPLE_RATE)
+    clamped: list[tuple[int, int]] = []
+    for s_raw, e_raw in raw_segments:
+        s = max(0, min(raw.size, int(s_raw)))
+        e = max(0, min(raw.size, int(e_raw)))
+        if e > s:
+            clamped.append((s, e))
+    clamped.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in clamped:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    speech_mask = np.zeros(raw.size, dtype=bool)
+    speech_chunks: list[np.ndarray] = []
+    for s, e in merged:
+        speech_mask[s:e] = True
+        speech_chunks.append(raw[s:e])
+
+    speech_audio = np.concatenate(speech_chunks).astype(np.float32) if speech_chunks else np.zeros(0, dtype=np.float32)
+    speech_duration_s = float(speech_audio.size / SAMPLE_RATE)
+
+    eval_sig = speech_audio if speech_audio.size > 0 else raw
+    speech_rms = float(np.sqrt(np.mean(np.square(eval_sig, dtype=np.float64))))
+    raw_rms_dbfs = 20.0 * math.log10(max(speech_rms, 1e-12))
+
+    noise_samples = raw[~speech_mask]
+    noise_floor_dbfs: Optional[float] = None
+    snr_db: Optional[float] = None
+    if noise_samples.size >= int(0.15 * SAMPLE_RATE):
+        noise_rms = float(np.sqrt(np.mean(np.square(noise_samples, dtype=np.float64))))
+        noise_floor_dbfs = 20.0 * math.log10(max(noise_rms, 1e-12))
+        snr_db = raw_rms_dbfs - noise_floor_dbfs
+
+    if raw_rms_dbfs < MIN_RAW_RMS_DBFS:
+        status = "too_quiet"
+        advice = "Mic quá nhỏ — ngồi gần micro hơn hoặc tăng âm lượng đầu vào."
+    elif clipping_ratio > WARN_CLIPPING_RATIO:
+        status = "clipping"
+        advice = "Âm thanh bị vỡ tiếng — lùi xa mic một chút hoặc giảm gain micro."
+    elif snr_db is not None and snr_db < WARN_LOW_SNR_DB:
+        status = "noisy"
+        advice = (
+            "Phòng rất ồn (SNR < 5 dB) — khó tách giọng chính xác, nên giảm tiếng ồn nền."
+            if snr_db < MIN_SNR_DB
+            else "Có tiếng ồn nền — nên bật camera để AV Fusion lọc nhiễu tốt hơn."
+        )
+    else:
+        status = "good"
+        advice = "Tín hiệu phòng & micro đạt chuẩn — sẵn sàng thu giọng mẫu và bảo vệ!"
+
+    return {
+        "status": status,
+        "speech_duration_s": round(speech_duration_s, 2),
+        "raw_rms_dbfs": round(raw_rms_dbfs, 1),
+        "noise_floor_dbfs": round(noise_floor_dbfs, 1) if noise_floor_dbfs is not None else None,
+        "snr_db": round(snr_db, 1) if snr_db is not None else None,
+        "clipping_ratio": round(clipping_ratio, 4),
+        "advice": advice,
+    }
