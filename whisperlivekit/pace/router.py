@@ -49,6 +49,9 @@ from whisperlivekit.session_limits import deny_upgrade
 logger = logging.getLogger(__name__)
 
 MAX_ENROLL_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+WS_HEARTBEAT_INTERVAL_S = 15.0
+WS_FINALIZING_PROGRESS_INTERVAL_S = 2.0
+TURN_WARN_DURATION_S = 120.0
 
 _MIME_TO_FORMAT = {
     "audio/wav": "wav",
@@ -587,6 +590,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
 
     await websocket.accept()
     active_turn: Optional[TurnState] = None
+    long_turn_warned = False
     ws_send_lock = asyncio.Lock()
     pass1_task: Optional[asyncio.Task[None]] = None
     pass1_wake: Optional[asyncio.Event] = None
@@ -595,6 +599,13 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
     async def _send_json_locked(data: dict[str, Any]) -> None:
         async with ws_send_lock:
             await websocket.send_json(data)
+
+    async def _heartbeat_loop() -> None:
+        while True:
+            await asyncio.sleep(WS_HEARTBEAT_INTERVAL_S)
+            await _send_json_locked({"type": "heartbeat", "ts": round(time.time(), 3)})
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
     async def _stop_pass1_worker() -> None:
         nonlocal pass1_task, pass1_wake, use_async_pass1
@@ -638,6 +649,14 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     continue
                 if live_msg is not None:
                     await _send_json_locked(live_msg.model_dump(mode="json"))
+                if not long_turn_warned and active_turn.duration_s >= TURN_WARN_DURATION_S:
+                    long_turn_warned = True
+                    await _send_json_locked({
+                        "type": "turn_warning",
+                        "code": "long_turn",
+                        "duration_s": round(active_turn.duration_s, 1),
+                        "detail": "Lượt nói đã vượt 120s — nên chốt lượt để Pass 2 xử lý nhanh và ổn định qua tunnel.",
+                    })
                 continue
 
             raw_text = message.get("text")
@@ -655,6 +674,9 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                 continue
 
             msg_type = payload.get("type")
+            if msg_type == "ping":
+                await _send_json_locked({"type": "pong", "ts": round(time.time(), 3)})
+                continue
             if msg_type == "start_turn":
                 try:
                     start_msg = StartTurnMessage.model_validate(payload)
@@ -710,6 +732,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                 except ValueError as exc:
                     await _send_json_locked({"type": "error", "code": "validation_error", "detail": str(exc)})
                     continue
+                long_turn_warned = False
 
                 if is_faster_whisper:
                     await _stop_pass1_worker()
@@ -776,6 +799,18 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                 await _stop_pass1_worker()
                 refiner = _get_turn_refiner(websocket, cfg) or refiner
                 ending_turn = active_turn
+                finalize_t0 = time.perf_counter()
+
+                async def _finalizing_progress_loop(tid: str = ending_turn.turn_id, start_t: float = finalize_t0) -> None:
+                    while True:
+                        await asyncio.sleep(WS_FINALIZING_PROGRESS_INTERVAL_S)
+                        await _send_json_locked({
+                            "type": "finalizing_progress",
+                            "turn_id": tid,
+                            "elapsed_ms": round((time.perf_counter() - start_t) * 1000.0, 1),
+                        })
+
+                progress_task = asyncio.create_task(_finalizing_progress_loop())
                 try:
                     turn_final = await ending_turn.end_turn(
                         session,
@@ -796,6 +831,14 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                         "detail": f"{type(exc).__name__}: {exc}",
                     })
                     continue
+                finally:
+                    progress_task.cancel()
+                    try:
+                        await progress_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
                 active_turn = None
                 await _send_json_locked(turn_final.model_dump(mode="json"))
 
@@ -828,6 +871,13 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
     except WebSocketDisconnect:
         logger.info("PACE WebSocket disconnected (session_id=%s)", session_id)
     finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
         await _stop_pass1_worker()
         if active_turn is not None and active_turn.phase == TurnPhase.ACTIVE:
             active_turn.cancel_turn()
