@@ -39,6 +39,11 @@ from whisperlivekit.pace.session_store import (
     StudentNotFoundError,
     StudentProfile,
 )
+from whisperlivekit.pace.tts_proxy import (
+    PcmDownsampler,
+    sanitize_text_for_speech,
+    tts_router,
+)
 from whisperlivekit.pace.turn_refiner import TurnRefiner
 from whisperlivekit.pace.voiceprint import (
     EnrollmentError,
@@ -64,6 +69,7 @@ __all__ = [
     "FakeSpeakerEmbedder",
     "FusedSegment",
     "FusionResult",
+    "PcmDownsampler",
     "PyannoteSegmenter",
     "SessionAlreadyExistsError",
     "SessionNotFoundError",
@@ -92,6 +98,8 @@ __all__ = [
     "pace_router",
     "resolve_shared_secret",
     "rms_normalize",
+    "sanitize_text_for_speech",
     "sign_turn_final",
+    "tts_router",
     "verify_gpu_token",
 ]

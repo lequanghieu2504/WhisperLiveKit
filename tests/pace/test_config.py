@@ -20,6 +20,10 @@ def test_pace_fields_appended_at_end_with_expected_defaults():
         "pace_tts_url",
         "pace_session_ttl_seconds",
         "pace_asr_model_size",
+        "pace_tts_api_key",
+        "pace_tts_model",
+        "pace_tts_source_sample_rate",
+        "pace_tts_output_sample_rate",
     ]
     assert field_names[-len(expected_tail) :] == expected_tail
 
@@ -32,6 +36,10 @@ def test_pace_fields_appended_at_end_with_expected_defaults():
     assert cfg.pace_tts_url is None
     assert cfg.pace_session_ttl_seconds == 3600
     assert cfg.pace_asr_model_size is None
+    assert cfg.pace_tts_api_key is None
+    assert cfg.pace_tts_model == "vieneu-v3-turbo"
+    assert cfg.pace_tts_source_sample_rate == 48000
+    assert cfg.pace_tts_output_sample_rate == 24000
 
 
 def test_parse_args_maps_all_pace_flags():
@@ -51,6 +59,14 @@ def test_parse_args_maps_all_pace_flags():
             "900",
             "--pace-asr-model-size",
             "small",
+            "--pace-tts-api-key",
+            "tts-secret",
+            "--pace-tts-model",
+            "custom-tts",
+            "--pace-tts-source-rate",
+            "48000",
+            "--pace-tts-output-rate",
+            "24000",
         ]
     )
     assert cfg.pace is True
@@ -61,6 +77,10 @@ def test_parse_args_maps_all_pace_flags():
     assert cfg.pace_tts_url == "http://127.0.0.1:9001"
     assert cfg.pace_session_ttl_seconds == 900
     assert cfg.pace_asr_model_size == "small"
+    assert cfg.pace_tts_api_key == "tts-secret"
+    assert cfg.pace_tts_model == "custom-tts"
+    assert cfg.pace_tts_source_sample_rate == 48000
+    assert cfg.pace_tts_output_sample_rate == 24000
 
 
 @pytest.mark.parametrize("backend", ["auto", "faster-whisper", "cohere", "funasr"])
@@ -76,6 +96,17 @@ def test_pace_validation_runs_regardless_of_asr_backend(backend):
     for bad_ttl in (0, -5, True):
         with pytest.raises(ValueError, match="pace_session_ttl_seconds"):
             WhisperLiveKitConfig(**kwargs, pace_session_ttl_seconds=bad_ttl)
+
+    with pytest.raises(ValueError, match="pace_tts_source_sample_rate"):
+        WhisperLiveKitConfig(**kwargs, pace_tts_source_sample_rate=0)
+    with pytest.raises(ValueError, match="pace_tts_output_sample_rate"):
+        WhisperLiveKitConfig(**kwargs, pace_tts_output_sample_rate=True)
+    with pytest.raises(ValueError, match="pace_tts_source_sample_rate must be >="):
+        WhisperLiveKitConfig(
+            **kwargs,
+            pace_tts_source_sample_rate=16000,
+            pace_tts_output_sample_rate=24000,
+        )
 
 
 def test_pace_segmentation_backends_tuple_values():

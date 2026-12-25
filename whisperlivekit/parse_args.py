@@ -1098,6 +1098,34 @@ def build_parser():
         dest="pace_asr_model_size",
         help="Optional faster-whisper model size/path override for PACE Pass 2 refinement.",
     )
+    pace_group.add_argument(
+        "--pace-tts-api-key",
+        type=str,
+        default=None,
+        dest="pace_tts_api_key",
+        help="Optional API key for the upstream TTS server (defaults to PACE_TTS_API_KEY env var).",
+    )
+    pace_group.add_argument(
+        "--pace-tts-model",
+        type=str,
+        default="vieneu-v3-turbo",
+        dest="pace_tts_model",
+        help="Default TTS model name forwarded to /v1/audio/speech (default: vieneu-v3-turbo).",
+    )
+    pace_group.add_argument(
+        "--pace-tts-source-rate",
+        type=int,
+        default=48000,
+        dest="pace_tts_source_sample_rate",
+        help="Upstream TTS PCM sample rate in Hz (default: 48000).",
+    )
+    pace_group.add_argument(
+        "--pace-tts-output-rate",
+        type=int,
+        default=24000,
+        dest="pace_tts_output_sample_rate",
+        help="Output streamed PCM sample rate in Hz (default: 24000).",
+    )
 
     return parser
 

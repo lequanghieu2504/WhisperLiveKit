@@ -246,6 +246,11 @@ class WhisperLiveKitConfig:
     pace_tts_url: Optional[str] = None
     pace_session_ttl_seconds: int = 3600
     pace_asr_model_size: Optional[str] = None
+    # None = fallback to PACE_TTS_API_KEY environment variable at runtime.
+    pace_tts_api_key: Optional[str] = None
+    pace_tts_model: str = "vieneu-v3-turbo"
+    pace_tts_source_sample_rate: int = 48000
+    pace_tts_output_sample_rate: int = 24000
 
     def __post_init__(self):
         if self.translation_backend not in TRANSLATION_BACKENDS:
@@ -344,6 +349,14 @@ class WhisperLiveKitConfig:
             or self.pace_session_ttl_seconds < 1
         ):
             raise ValueError("pace_session_ttl_seconds must be a positive integer.")
+        for rate_name in ("pace_tts_source_sample_rate", "pace_tts_output_sample_rate"):
+            rate_val = getattr(self, rate_name)
+            if isinstance(rate_val, bool) or not isinstance(rate_val, int) or rate_val < 1:
+                raise ValueError(f"{rate_name} must be a positive integer.")
+        if self.pace_tts_source_sample_rate < self.pace_tts_output_sample_rate:
+            raise ValueError(
+                "pace_tts_source_sample_rate must be >= pace_tts_output_sample_rate."
+            )
 
         if self.backend == "cohere":
             label = "Cohere Transcribe 2"

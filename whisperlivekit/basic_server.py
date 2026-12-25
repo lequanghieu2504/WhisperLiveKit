@@ -103,6 +103,10 @@ async def lifespan(app: FastAPI):
     finally:
         if wyoming is not None:
             await wyoming.close()
+        tts_client = getattr(app.state, "pace_tts_http_client", None)
+        if tts_client is not None:
+            await tts_client.aclose()
+            app.state.pace_tts_http_client = None
 
 
 router = APIRouter()
@@ -743,13 +747,16 @@ def create_app(server_config: WhisperLiveKitConfig | None = None) -> FastAPI:
     if application.state.config.pace:
         from whisperlivekit.pace.router import pace_router
         from whisperlivekit.pace.session_store import SessionStore
+        from whisperlivekit.pace.tts_proxy import tts_router
 
         application.state.pace_session_store = SessionStore(
             default_ttl_seconds=application.state.config.pace_session_ttl_seconds
         )
         application.state.pace_embedder = None
         application.state.pace_turn_refiner = None
+        application.state.pace_tts_http_client = None
         application.include_router(pace_router)
+        application.include_router(tts_router)
     return application
 
 
