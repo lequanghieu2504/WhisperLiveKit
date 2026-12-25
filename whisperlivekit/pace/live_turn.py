@@ -44,7 +44,8 @@ LIVE_VP_WINDOW_SAMPLES = int(1.5 * SAMPLE_RATE)  # 24000 samples (1.5s)
 LIVE_VP_HOP_SAMPLES = int(0.5 * SAMPLE_RATE)  # 8000 samples (0.5s)
 LIVE_VP_TELEMETRY_WINDOW_MS = 1500
 SPEECH_RMS_THRESHOLD_DBFS = -45.0
-SILENCE_HANGOVER_SAMPLES = int(0.8 * SAMPLE_RATE)
+PRE_ROLL_SAMPLES = int(0.6 * SAMPLE_RATE)
+SILENCE_HANGOVER_SAMPLES = int(1.0 * SAMPLE_RATE)
 MAX_LIP_MODULATION = 10.0
 
 _HALLUCINATION_SUBSTRINGS = (
@@ -313,11 +314,13 @@ def _create_asr_processor(
     if asr is None or args is None:
         return None
 
+    has_vac = getattr(transcription_engine, "vac_session", None) is not None
     raw_asr = getattr(asr, "_asr", asr)
     if raw_asr.__class__.__name__ == "FasterWhisperASR":
         kargs = getattr(raw_asr, "transcribe_kargs", None)
         if isinstance(kargs, dict):
-            kargs.setdefault("vad_filter", True)
+            if not has_vac:
+                kargs.setdefault("vad_filter", True)
             kargs.setdefault("no_speech_threshold", 0.6)
             kargs.setdefault("compression_ratio_threshold", 2.2)
             kargs.setdefault("log_prob_threshold", -1.0)
@@ -387,6 +390,11 @@ class TurnState:
         self._last_vp_sample_count: int = 0
         self._voiced_samples_seen: bool = False
         self._silence_samples_after_speech: int = 0
+        self._preroll_chunks: deque[np.ndarray] = deque()
+        self._preroll_samples: int = 0
+        self._pending_asr_lock = threading.Lock()
+        self._pending_asr_chunks: list[np.ndarray] = []
+        self._pending_asr_samples: int = 0
         self._vac: Optional[Any] = None
         self._vac_active: bool = False
         vac_session = getattr(transcription_engine, "vac_session", None) if transcription_engine is not None else None
@@ -396,8 +404,9 @@ class TurnState:
 
                 self._vac = FixedVADIterator(
                     OnnxWrapper(session=vac_session),
-                    threshold=0.5,
+                    threshold=0.35,
                     min_silence_duration_ms=600,
+                    speech_pad_ms=100,
                 )
             except Exception:
                 self._vac = None
@@ -535,15 +544,19 @@ class TurnState:
             buf = self.asr_processor.get_buffer()
             unstable = str(getattr(buf, "text", "") or "").strip()
 
-            if is_whisper_hallucination(new_text) or is_whisper_hallucination(unstable):
+            if is_whisper_hallucination(new_text):
                 self.unstable_text = ""
-                if hasattr(self.asr_processor, "init"):
+                if not self.committed_tokens and hasattr(self.asr_processor, "init"):
                     self.asr_processor.init(offset=audio_end_s)
                 return
 
             if new_tokens:
                 self.committed_tokens.extend(new_tokens)
-            self.unstable_text = unstable
+
+            if is_whisper_hallucination(unstable):
+                self.unstable_text = ""
+            else:
+                self.unstable_text = unstable
 
     def _run_voiceprint_step(
         self,
@@ -569,21 +582,13 @@ class TurnState:
             return None
         return best_id, student_names.get(best_id, best_id), best_score
 
-    async def process_audio_chunk(
-        self,
-        pcm_bytes: bytes,
-        session: DefenseSession,
-    ) -> Optional[LiveUpdateMessage]:
-        """Ingest a binary PCM chunk, run Pass 1 ASR + live voiceprint, and emit ``live_update``."""
-        samples = self.append_pcm(pcm_bytes)
-        if samples.size == 0:
-            return None
-
+    def _gate_and_preroll(self, samples: np.ndarray) -> Optional[np.ndarray]:
+        """Gate silence with Silero VAC (or RMS fallback) while preserving 0.6s pre-roll."""
         rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
         rms_dbfs = 20.0 * math.log10(max(rms, 1e-12))
 
         if self._vac is not None:
-            events = await asyncio.to_thread(self._vac, samples)
+            events = self._vac(samples)
             self._vac_active = bool(self._vac.triggered) or any("start" in ev for ev in events)
             is_speech = self._vac_active
         else:
@@ -594,73 +599,47 @@ class TurnState:
                 self.first_speech_at = float(self._clock())
             self._voiced_samples_seen = True
             self._silence_samples_after_speech = 0
-        else:
-            self._silence_samples_after_speech += int(samples.size)
+            if self._preroll_chunks:
+                parts = list(self._preroll_chunks)
+                parts.append(samples)
+                self._preroll_chunks.clear()
+                self._preroll_samples = 0
+                return np.concatenate(parts)
+            return samples
 
-        if self._vac is not None:
-            feed_asr = (
-                self.asr_processor is not None
-                and self._voiced_samples_seen
-                and (self._vac_active or self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES)
-            )
-        else:
-            feed_asr = (
-                self.asr_processor is not None
-                and self._voiced_samples_seen
-                and self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES
-            )
-        run_asr_iter = False
-        if feed_asr:
-            self._samples_since_asr += int(samples.size)
-            if self._samples_since_asr >= self.asr_min_new_samples:
-                self._samples_since_asr = 0
-                run_asr_iter = True
+        self._silence_samples_after_speech += int(samples.size)
+        if self._voiced_samples_seen and self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES:
+            return samples
 
+        self._preroll_chunks.append(samples)
+        self._preroll_samples += int(samples.size)
+        while self._preroll_samples > PRE_ROLL_SAMPLES and len(self._preroll_chunks) > 1:
+            removed = self._preroll_chunks.popleft()
+            self._preroll_samples -= int(removed.size)
+        return None
+
+    def _maybe_prepare_vp_window(self, session: DefenseSession) -> tuple[bool, Optional[np.ndarray], dict[str, np.ndarray]]:
         total_samples = len(self.pcm_buffer) // 2
         centroids = session.enrolled_centroids()
-        should_run_vp = False
-        vp_window: Optional[np.ndarray] = None
-        if self.embedder is not None and centroids:
-            hop_elapsed = total_samples - self._last_vp_sample_count
-            if (
-                total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= LIVE_VP_HOP_SAMPLES
-            ) or (
-                self._last_vp_sample_count == 0
-                and self.first_speech_at is not None
-                and total_samples >= 400
-            ):
-                full_audio = self.full_audio_float32()
-                candidate_window = full_audio[-LIVE_VP_WINDOW_SAMPLES:].copy()
-                win_rms = float(np.sqrt(np.mean(np.square(candidate_window, dtype=np.float64))))
-                if win_rms > 1e-4:
-                    should_run_vp = True
-                    vp_window = candidate_window
-                    self._last_vp_sample_count = total_samples
+        if self.embedder is None or not centroids:
+            return False, None, centroids
+        hop_elapsed = total_samples - self._last_vp_sample_count
+        if (
+            total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= LIVE_VP_HOP_SAMPLES
+        ) or (
+            self._last_vp_sample_count == 0
+            and self.first_speech_at is not None
+            and total_samples >= 400
+        ):
+            full_audio = self.full_audio_float32()
+            candidate_window = full_audio[-LIVE_VP_WINDOW_SAMPLES:].copy()
+            win_rms = float(np.sqrt(np.mean(np.square(candidate_window, dtype=np.float64))))
+            if win_rms > 1e-4:
+                self._last_vp_sample_count = total_samples
+                return True, candidate_window, centroids
+        return False, None, centroids
 
-        tasks: list[Any] = []
-        if feed_asr:
-            tasks.append(
-                asyncio.to_thread(self._run_asr_step, samples, self.duration_s, run_asr_iter)
-            )
-        if should_run_vp and vp_window is not None:
-            telemetry_snapshot = self._snapshot_visual_telemetry()
-            tasks.append(
-                asyncio.to_thread(
-                    self._run_voiceprint_step,
-                    vp_window,
-                    centroids,
-                    session.student_names(),
-                    telemetry_snapshot,
-                )
-            )
-
-        if tasks:
-            results = await asyncio.gather(*tasks)
-            if should_run_vp and vp_window is not None:
-                vp_result = results[-1]
-                if vp_result is not None:
-                    self.last_speaker_id, self.last_speaker_name, self.last_confidence = vp_result
-
+    def _build_live_update(self) -> Optional[LiveUpdateMessage]:
         committed_text = self._committed_text()
         if (committed_text or self.unstable_text) and self.first_speech_at is None:
             self.first_speech_at = float(self._clock())
@@ -689,6 +668,130 @@ class TurnState:
             timestamp=round(_finite_float(self.duration_s, low=0.0), 4),
         )
 
+    def ingest_audio_fast(self, pcm_bytes: bytes, session: DefenseSession) -> bool:
+        """Non-blocking ingestion for async coalescing Pass 1 worker.
+
+        Returns ``True`` when enough gated audio has accumulated for an ASR pass
+        or when a live voiceprint hop is ready to run.
+        """
+        samples = self.append_pcm(pcm_bytes)
+        if samples.size == 0:
+            return False
+
+        gated = self._gate_and_preroll(samples)
+        asr_ready = False
+        if gated is not None and self.asr_processor is not None:
+            with self._pending_asr_lock:
+                self._pending_asr_chunks.append(gated)
+                self._pending_asr_samples += int(gated.size)
+                asr_ready = self._pending_asr_samples >= max(1, self.asr_min_new_samples)
+
+        total_samples = len(self.pcm_buffer) // 2
+        vp_ready = False
+        if self.embedder is not None and session.enrolled_centroids():
+            hop_elapsed = total_samples - self._last_vp_sample_count
+            vp_ready = (
+                (total_samples >= LIVE_VP_WINDOW_SAMPLES and hop_elapsed >= LIVE_VP_HOP_SAMPLES)
+                or (
+                    self._last_vp_sample_count == 0
+                    and self.first_speech_at is not None
+                    and total_samples >= 400
+                )
+            )
+        return asr_ready or vp_ready
+
+    async def flush_pass1_coalesced(self, session: DefenseSession) -> Optional[LiveUpdateMessage]:
+        """Drain all coalesced gated audio and run one Pass 1 ASR + voiceprint step."""
+        gated_audio: Optional[np.ndarray] = None
+        if self.asr_processor is not None:
+            with self._pending_asr_lock:
+                if self._pending_asr_chunks:
+                    gated_audio = (
+                        self._pending_asr_chunks[0]
+                        if len(self._pending_asr_chunks) == 1
+                        else np.concatenate(self._pending_asr_chunks)
+                    )
+                    self._pending_asr_chunks.clear()
+                    self._pending_asr_samples = 0
+
+        should_run_vp, vp_window, centroids = self._maybe_prepare_vp_window(session)
+        tasks: list[Any] = []
+        if gated_audio is not None:
+            tasks.append(
+                asyncio.to_thread(self._run_asr_step, gated_audio, self.duration_s, True)
+            )
+        if should_run_vp and vp_window is not None:
+            telemetry_snapshot = self._snapshot_visual_telemetry()
+            tasks.append(
+                asyncio.to_thread(
+                    self._run_voiceprint_step,
+                    vp_window,
+                    centroids,
+                    session.student_names(),
+                    telemetry_snapshot,
+                )
+            )
+
+        if tasks:
+            results = await asyncio.gather(*tasks)
+            if should_run_vp and vp_window is not None:
+                vp_result = results[-1]
+                if vp_result is not None:
+                    self.last_speaker_id, self.last_speaker_name, self.last_confidence = vp_result
+
+        return self._build_live_update()
+
+    async def process_audio_chunk(
+        self,
+        pcm_bytes: bytes,
+        session: DefenseSession,
+    ) -> Optional[LiveUpdateMessage]:
+        """Ingest a binary PCM chunk, run Pass 1 ASR + live voiceprint, and emit ``live_update``."""
+        samples = self.append_pcm(pcm_bytes)
+        if samples.size == 0:
+            return None
+
+        gated = (
+            await asyncio.to_thread(self._gate_and_preroll, samples)
+            if self._vac is not None
+            else self._gate_and_preroll(samples)
+        )
+        feed_asr = gated is not None and self.asr_processor is not None
+        run_asr_iter = False
+        if feed_asr:
+            self._samples_since_asr += int(gated.size)
+            if self._samples_since_asr >= self.asr_min_new_samples:
+                self._samples_since_asr = 0
+                run_asr_iter = True
+
+        should_run_vp, vp_window, centroids = self._maybe_prepare_vp_window(session)
+
+        tasks: list[Any] = []
+        if feed_asr and gated is not None:
+            tasks.append(
+                asyncio.to_thread(self._run_asr_step, gated, self.duration_s, run_asr_iter)
+            )
+        if should_run_vp and vp_window is not None:
+            telemetry_snapshot = self._snapshot_visual_telemetry()
+            tasks.append(
+                asyncio.to_thread(
+                    self._run_voiceprint_step,
+                    vp_window,
+                    centroids,
+                    session.student_names(),
+                    telemetry_snapshot,
+                )
+            )
+
+        if tasks:
+            results = await asyncio.gather(*tasks)
+            if should_run_vp and vp_window is not None:
+                vp_result = results[-1]
+                if vp_result is not None:
+                    self.last_speaker_id, self.last_speaker_name, self.last_confidence = vp_result
+
+        return self._build_live_update()
+
     def _finish_asr_sync(self) -> None:
         if self.asr_processor is None or not hasattr(self.asr_processor, "finish"):
             return
@@ -714,7 +817,13 @@ class TurnState:
             raise RuntimeError(f"Cannot end turn in phase {self.phase.value!r}.")
         self.phase = TurnPhase.FINALIZING
 
-        await asyncio.to_thread(self._finish_asr_sync)
+        refiner_runs_full_asr = refiner is not None and (
+            getattr(refiner, "asr_fn", None) is not None
+            or getattr(refiner, "whisper_model", None) is not None
+            or getattr(getattr(refiner, "config", None), "transcription", True) is not False
+        )
+        if not refiner_runs_full_asr:
+            await asyncio.to_thread(self._finish_asr_sync)
 
         if refiner is not None:
             refined = refiner.refine_turn(

@@ -434,6 +434,7 @@ class TurnRefiner:
                 word_timestamps=True,
                 condition_on_previous_text=False,
                 vad_filter=True,
+                vad_parameters={"threshold": 0.35, "min_speech_duration_ms": 150, "speech_pad_ms": 400},
                 no_speech_threshold=0.6,
                 compression_ratio_threshold=2.2,
                 log_prob_threshold=-1.0,

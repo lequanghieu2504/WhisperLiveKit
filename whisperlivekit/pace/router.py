@@ -474,6 +474,29 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
 
     await websocket.accept()
     active_turn: Optional[TurnState] = None
+    ws_send_lock = asyncio.Lock()
+    pass1_task: Optional[asyncio.Task[None]] = None
+    pass1_wake: Optional[asyncio.Event] = None
+    use_async_pass1 = False
+
+    async def _send_json_locked(data: dict[str, Any]) -> None:
+        async with ws_send_lock:
+            await websocket.send_json(data)
+
+    async def _stop_pass1_worker() -> None:
+        nonlocal pass1_task, pass1_wake, use_async_pass1
+        task = pass1_task
+        pass1_task = None
+        pass1_wake = None
+        use_async_pass1 = False
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
 
     try:
         while True:
@@ -484,19 +507,24 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
             raw_bytes = message.get("bytes")
             if raw_bytes is not None:
                 if active_turn is None or active_turn.phase != TurnPhase.ACTIVE:
-                    await _send_ws_error(
-                        websocket,
-                        "no_active_turn",
-                        "No active turn; send start_turn before streaming audio.",
-                    )
+                    await _send_json_locked({
+                        "type": "error",
+                        "code": "no_active_turn",
+                        "detail": "No active turn; send start_turn before streaming audio.",
+                    })
                     continue
                 try:
-                    live_msg = await active_turn.process_audio_chunk(raw_bytes, session)
+                    if use_async_pass1 and pass1_wake is not None:
+                        if active_turn.ingest_audio_fast(raw_bytes, session):
+                            pass1_wake.set()
+                        live_msg = None
+                    else:
+                        live_msg = await active_turn.process_audio_chunk(raw_bytes, session)
                 except ValueError as exc:
-                    await _send_ws_error(websocket, "audio_buffer_error", str(exc))
+                    await _send_json_locked({"type": "error", "code": "audio_buffer_error", "detail": str(exc)})
                     continue
                 if live_msg is not None:
-                    await websocket.send_json(live_msg.model_dump(mode="json"))
+                    await _send_json_locked(live_msg.model_dump(mode="json"))
                 continue
 
             raw_text = message.get("text")
@@ -552,11 +580,8 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     effective_lang = None
 
                 raw_asr = getattr(transcription_engine, "asr", None)
-                asr_min_new_samples = (
-                    int(0.5 * 16000)
-                    if raw_asr is not None and raw_asr.__class__.__name__ == "FasterWhisperASR"
-                    else 0
-                )
+                is_faster_whisper = raw_asr is not None and raw_asr.__class__.__name__ == "FasterWhisperASR"
+                asr_min_new_samples = int(0.3 * 16000) if is_faster_whisper else 0
                 try:
                     active_turn = TurnState(
                         session_id=session_id,
@@ -570,8 +595,35 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                         asr_min_new_samples=asr_min_new_samples,
                     )
                 except ValueError as exc:
-                    await _send_ws_error(websocket, "validation_error", str(exc))
+                    await _send_json_locked({"type": "error", "code": "validation_error", "detail": str(exc)})
                     continue
+
+                if is_faster_whisper:
+                    await _stop_pass1_worker()
+                    turn_ref = active_turn
+                    wake_event = asyncio.Event()
+                    pass1_wake = wake_event
+                    use_async_pass1 = True
+
+                    async def _pass1_worker() -> None:
+                        while turn_ref.phase == TurnPhase.ACTIVE:
+                            await wake_event.wait()
+                            wake_event.clear()
+                            while turn_ref.phase == TurnPhase.ACTIVE:
+                                try:
+                                    upd = await turn_ref.flush_pass1_coalesced(session)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:
+                                    logger.warning("PACE Pass 1 worker error: %s", exc)
+                                    break
+                                if upd is not None and turn_ref.phase == TurnPhase.ACTIVE:
+                                    await _send_json_locked(upd.model_dump(mode="json"))
+                                if not wake_event.is_set():
+                                    break
+                                wake_event.clear()
+
+                    pass1_task = asyncio.create_task(_pass1_worker())
 
             elif msg_type == "visual_telemetry":
                 try:
@@ -608,6 +660,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     session = store.get_session(session_id, touch=True)
                 except SessionNotFoundError:
                     pass
+                await _stop_pass1_worker()
                 refiner = _get_turn_refiner(websocket, cfg) or refiner
                 turn_final = await active_turn.end_turn(
                     session,
@@ -616,7 +669,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     dev_no_auth=cfg.pace_dev_no_auth,
                 )
                 active_turn = None
-                await websocket.send_json(turn_final.model_dump(mode="json"))
+                await _send_json_locked(turn_final.model_dump(mode="json"))
 
             elif msg_type == "cancel_turn":
                 try:
@@ -634,6 +687,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                         f"Expected turn_id {active_turn.turn_id!r}, got {cancel_msg.turn_id!r}.",
                     )
                     continue
+                await _stop_pass1_worker()
                 active_turn.cancel_turn()
                 active_turn = None
 
@@ -646,5 +700,6 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
     except WebSocketDisconnect:
         logger.info("PACE WebSocket disconnected (session_id=%s)", session_id)
     finally:
+        await _stop_pass1_worker()
         if active_turn is not None and active_turn.phase == TurnPhase.ACTIVE:
             active_turn.cancel_turn()
