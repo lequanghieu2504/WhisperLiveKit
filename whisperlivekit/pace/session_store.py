@@ -6,11 +6,12 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
 from whisperlivekit.pace.schemas import SessionResponse, StudentInput, StudentStatusResponse
+from whisperlivekit.pace.voiceprint import MAX_SESSION_EXEMPLARS, l2_normalize
 
 
 class SessionNotFoundError(KeyError):
@@ -32,6 +33,8 @@ class StudentProfile:
     student_id: str
     student_name: str
     centroid: Optional[np.ndarray] = None
+    exemplars: list[np.ndarray] = field(default_factory=list)
+    session_exemplars: list[np.ndarray] = field(default_factory=list)
     embeddings_count: int = 0
     speech_duration_s: float = 0.0
     enrolled: bool = False
@@ -61,6 +64,37 @@ class DefenseSession:
                 for sid, profile in self.students.items()
                 if profile.enrolled and profile.centroid is not None
             }
+
+    def enrolled_exemplars(self) -> dict[str, list[np.ndarray]]:
+        """Return copies of enrollment + room-adapted exemplars keyed by ``student_id``."""
+        with self._lock:
+            return {
+                sid: [e.copy() for e in (profile.exemplars + profile.session_exemplars)]
+                for sid, profile in self.students.items()
+                if profile.enrolled and (profile.exemplars or profile.session_exemplars)
+            }
+
+    def add_session_exemplar(
+        self,
+        student_id: str,
+        embedding: np.ndarray,
+        *,
+        max_exemplars: int = MAX_SESSION_EXEMPLARS,
+    ) -> None:
+        """Append a room-adapted L2-normalized exemplar bounded FIFO to ``max_exemplars``."""
+        normed = l2_normalize(np.asarray(embedding, dtype=np.float32))
+        if normed.size == 0 or float(np.linalg.norm(normed)) < 1e-6:
+            return
+        cap = max(1, int(max_exemplars))
+        with self._lock:
+            profile = self.students.get(student_id)
+            if profile is None:
+                raise StudentNotFoundError(
+                    f"Student {student_id!r} not found in session {self.session_id!r}."
+                )
+            profile.session_exemplars.append(normed.copy())
+            if len(profile.session_exemplars) > cap:
+                profile.session_exemplars = profile.session_exemplars[-cap:]
 
     def student_names(self) -> dict[str, str]:
         """Return mapping of ``student_id -> student_name``."""
@@ -239,9 +273,15 @@ class SessionStore:
         centroid: np.ndarray,
         embeddings_count: int,
         speech_duration_s: float,
+        exemplars: Optional[Sequence[np.ndarray]] = None,
     ) -> StudentProfile:
-        """Persist enrollment centroid and quality statistics for a student."""
+        """Persist enrollment centroid, optional exemplars, and quality stats for a student."""
         copied = np.asarray(centroid, dtype=np.float32).copy()
+        copied_exemplars = (
+            [np.asarray(e, dtype=np.float32).copy() for e in exemplars]
+            if exemplars is not None
+            else []
+        )
         with self._lock:
             session = self.get_session(session_id, touch=True)
             with session._lock:
@@ -251,6 +291,8 @@ class SessionStore:
                         f"Student {student_id!r} not found in session {session_id!r}."
                     )
                 profile.centroid = copied
+                profile.exemplars = copied_exemplars
+                profile.session_exemplars = []
                 profile.embeddings_count = int(embeddings_count)
                 profile.speech_duration_s = float(speech_duration_s)
                 profile.enrolled = True

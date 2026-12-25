@@ -57,6 +57,7 @@ from whisperlivekit.pace.voiceprint import (
     extract_speech_segments,
     maybe_adapt_ema,
     rms_normalize,
+    score_student_prototypes,
 )
 
 __all__ = [
@@ -99,6 +100,7 @@ __all__ = [
     "resolve_shared_secret",
     "rms_normalize",
     "sanitize_text_for_speech",
+    "score_student_prototypes",
     "sign_turn_final",
     "tts_router",
     "verify_gpu_token",

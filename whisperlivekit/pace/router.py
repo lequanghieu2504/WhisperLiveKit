@@ -404,6 +404,7 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
             result.centroid,
             result.embeddings_count,
             result.speech_duration_s,
+            exemplars=result.exemplars,
         )
     except (SessionNotFoundError, StudentNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

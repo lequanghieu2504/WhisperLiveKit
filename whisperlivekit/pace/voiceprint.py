@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Callable, Optional, Protocol, runtime_checkable
+from typing import Callable, Optional, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 import torch
@@ -31,6 +31,9 @@ WARN_CLIPPING_RATIO = 0.02
 EMA_MIN_DURATION_S = 2.5
 EMA_MIN_BEST_SCORE = 0.75
 EMA_MIN_MARGIN = 0.15
+
+MAX_ENROLL_EXEMPLARS = 12
+MAX_SESSION_EXEMPLARS = 6
 
 _VAD_LOCK = threading.Lock()
 _CACHED_VAD_BACKEND: Optional[tuple[str, object]] = None
@@ -492,6 +495,7 @@ class EnrollmentResult:
         clipping_ratio: float,
         quality_warnings: list[str],
         similar_pairs: list[tuple[str, float]],
+        exemplars: Optional[list[np.ndarray]] = None,
     ) -> None:
         self.student_id = student_id
         self.centroid = centroid
@@ -503,6 +507,7 @@ class EnrollmentResult:
         self.clipping_ratio = clipping_ratio
         self.quality_warnings = quality_warnings
         self.similar_pairs = similar_pairs
+        self.exemplars = list(exemplars or [])
 
 
 def enroll_student(
@@ -604,6 +609,12 @@ def enroll_student(
     embeddings = [l2_normalize(embedder.embed(win)) for win in windows]
     centroid = l2_normalize(np.mean(np.stack(embeddings, axis=0), axis=0))
 
+    if len(embeddings) > MAX_ENROLL_EXEMPLARS:
+        idxs = np.linspace(0, len(embeddings) - 1, MAX_ENROLL_EXEMPLARS, dtype=int)
+        kept_exemplars = [embeddings[int(i)].copy() for i in idxs]
+    else:
+        kept_exemplars = [e.copy() for e in embeddings]
+
     similar_pairs: list[tuple[str, float]] = []
     if existing_centroids:
         for other_id, other_centroid in sorted(existing_centroids.items()):
@@ -624,7 +635,31 @@ def enroll_student(
         clipping_ratio=clipping_ratio,
         quality_warnings=quality_warnings,
         similar_pairs=similar_pairs,
+        exemplars=kept_exemplars,
     )
+
+
+def score_student_prototypes(
+    embedding: np.ndarray,
+    centroid: np.ndarray,
+    exemplars: Sequence[np.ndarray] = (),
+    *,
+    centroid_weight: float = 0.65,
+) -> float:
+    """Score an embedding against a student's centroid and optional multi-prototype exemplars."""
+    c_sim = cosine_similarity(embedding, centroid)
+    if not exemplars:
+        return c_sim
+    ex_sims: list[float] = []
+    for ex in exemplars:
+        try:
+            ex_sims.append(cosine_similarity(embedding, ex))
+        except ValueError:
+            continue
+    if not ex_sims:
+        return c_sim
+    w = max(0.0, min(1.0, float(centroid_weight)))
+    return float(w * c_sim + (1.0 - w) * max(ex_sims))
 
 
 def maybe_adapt_ema(
