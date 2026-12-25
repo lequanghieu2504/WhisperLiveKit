@@ -569,3 +569,36 @@ $ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/t
 - **Triển khai Docker Compose (`compose.pace.yml`):**
   - Mặc định `docker compose -f compose.pace.yml --env-file .env.pace up --build -d` chỉ chạy container `wlk-engine` (`depends_on` đã gỡ, `PACE_TTS_URL` mặc định rỗng).
   - Profile tùy chọn `--profile vieneu` vẫn được giữ lại nếu sau này muốn tự host `vieneu-tts` hoặc proxy OpenAI-compatible TTS qua `/api/v1/tts/stream`.
+
+---
+
+### Chặng 6 — Hậu kiểm thực chiến quán cafe & Nâng cấp Maximum Speaker/ASR Accuracy
+
+#### Nguyên nhân gốc tìm được từ ảnh test thực tế (`00:05–00:07` Red-X)
+1. **Lỗi dấu X (`00:05–00:07` SV1 bị gán nhầm sang SV2):** Segmenter gộp câu hỏi `"Hello 12343 bây giờ mình đang ở quán gì?"` (SV1) dính liền với câu sau `"tôi đang ở quán Lam Chieu..."` (SV2) không có khoảng lặng → nhúng chung embedding 1 lần bị câu dài phía sau nuốt mất.
+2. **Lỗi `"Chưa rõ · conf 1.00"` (`00:03` `"Hello"`):** Khi `best_sid is None`, `av_fusion.py` fallback về `seg_conf = 1.0` của segmenter thay vì `0.0`.
+3. **Điểm cosine thấp (`0.21–0.42`) ở môi trường ồn & giọng thật:** `WeSpeaker ResNet34-LM` thực tế cho cosine tự nhiên chỉ ~`0.49–0.56` (clean) và ~`0.32–0.46` (6–8dB ồn) — khiến EMA cũ (`>= 0.75`) gần như không bao giờ học thích nghi được trong phòng họp/quán cafe.
+4. **Mù ranh giới đa cửa sổ ở `PyannoteSegmenter._decode_multi_window`:** So sánh exact-frame `>= 0.5` bỏ sót các chuyển người bị lệch ±1–2 frame giữa các cửa sổ trượt chồng lấp.
+5. **Whisper lặp chữ / hallucination khi ồn (`"wow wow wow wow"`):** Thiếu `vad_filter`, `repetition_penalty`, `no_speech_threshold`, `hallucination_silence_threshold`, và `hotwords`.
+
+#### 7 nâng cấp đã triển khai
+1. **Multi-Prototype Voiceprint Bank & Room-Adapted Exemplars** (`voiceprint.py`, `session_store.py`, `router.py`, `turn_refiner.py`): giữ tới 12 exemplar enrollment + FIFO 6 exemplar sạch tự thu trong phiên (điều kiện `>= 2.5s`, `!overlap`, `best >= 0.45`, `margin >= 0.18`, `winner == max_audio`).
+2. **Multi-Window Change-Point Smoothing** (`segmentation.py`): gom mật độ `change_votes` trong cửa sổ ±100ms + peak-picking cách nhau ≥ `min_segment_s` (khắc phục lỗi lệch ±1–2 frame).
+3. **AudioVisualFusion nâng cao** (`av_fusion.py`): mở rộng an toàn slice `< 0.5s` theo ranh giới `[prev_end, next_start]`, cắt im lặng bằng Silero VAD cho đoạn `>= 1.2s` (với WeSpeaker thật), multi-window `3.0s/1.5s` cho đoạn `>= 4.5s`, session-mean debiasing (`shrinkage=0.5`, blend `0.25`), signed fallback khi cosine `<= 0`, sửa triệt để `"Chưa rõ · conf 0.0"`, và calibrated posterior confidence (`T=0.15`).
+4. **Leave-One-Out In-Turn Acoustic Anchor Graph & Viterbi Short-Burst Continuity** (`speaker_refiner.py`): tinh chỉnh các đoạn không chắc chắn bằng tâm giọng neo thực tế trong cùng phòng (trừ chính nó, yêu cầu ≥ 2 speaker neo) và nối các mẩu siêu ngắn `< 0.55s` (`"Hello"`) bị đứt đoạn.
+5. **ASR-Guided Clause Splitting** (`turn_refiner.py`): tự tách segment không overlap `>= 1.4s` tại dấu `.`, `?`, `!` hoặc khoảng dừng `>= 0.35s` (mỗi vế ≥ `0.55s`) **trước** khi gọi AV Fusion.
+6. **Whisper Anti-Hallucination & Hotwords** (`turn_refiner.py`): tự động bật `vad_filter=True`, `vad_parameters={"min_silence_duration_ms": 350}`, `repetition_penalty=1.1`, `no_speech_threshold=0.6`, `hallucination_silence_threshold=1.0`, `hotwords` từ `domain_terms` khi model hỗ trợ.
+7. **Khuyến nghị `Wespeaker/wespeaker-voxceleb-resnet293-LM` trên GPU** (`compose.pace.yml`, `.env.pace.example`): giữ `onnx-community/wespeaker-voxceleb-resnet34-LM` cho CPU nhẹ; *(không thêm high-pass 80Hz vì thực nghiệm làm giảm margin trên giọng nam)*.
+
+#### Danh sách commit (Chặng 6)
+- `4be5c3f` — `feat(pace): add multi-prototype voiceprint bank and room-adapted exemplars`
+- `90e7ccf` — `fix(pace): smooth multi-window pyannote speaker-change votes across overlapping windows`
+- `3d941f8` — `feat(pace): add VAD-stripped multi-window scoring, session debiasing, and calibrated confidence in AVFusion`
+- `6db3028` — `feat(pace): add leave-one-out in-turn acoustic anchor refinement and Viterbi short-burst continuity`
+- `7e15a4d` — `feat(pace): wire ASR-guided clause splitting, anchor refinement, Whisper anti-hallucination, and room exemplars`
+
+#### Kết quả ablation thực tế (LibriSpeech + 6dB pink cafe noise + zero-gap `?` switch + burst 0.35s)
+| Model | BEFORE word_acc | AFTER word_acc | Conf `SV1` (câu chính) | Conf `SV1` (`Hello` + câu ngắn) | Conf `SV2` (câu sau) |
+|---|---:|---:|---:|---:|---:|
+| `wespeaker-voxceleb-resnet34-LM` | 8/11 (72.7%) | **11/11 (100.0%)** | 0.899 | 0.437 | 0.243 |
+| `wespeaker-voxceleb-resnet293-LM` | 8/11 (72.7%) | **11/11 (100.0%)** | 0.906 | **0.551** | **0.377** |

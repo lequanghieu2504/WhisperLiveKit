@@ -49,7 +49,7 @@ services:
       - --pace-segmentation-backend
       - ${PACE_SEGMENTATION_BACKEND:-auto}
       - --pace-embedding-model
-      - ${PACE_EMBEDDING_MODEL:-onnx-community/wespeaker-voxceleb-resnet34-LM}
+      - ${PACE_EMBEDDING_MODEL:-Wespeaker/wespeaker-voxceleb-resnet293-LM}
       - --pace-tts-model
       - ${PACE_TTS_MODEL:-vieneu-v3-turbo}
       - --pace-tts-source-rate
