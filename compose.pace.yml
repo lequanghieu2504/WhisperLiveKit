@@ -1,0 +1,86 @@
+# PACE GPU Media Plane (1 GPU server, 2 isolated containers: wlk-engine + vieneu-tts)
+# Usage:
+#   cp .env.pace.example .env.pace   # fill PACE_GPU_SHARED_SECRET, HF_TOKEN, etc.
+#   docker compose -f compose.pace.yml --env-file .env.pace up --build -d
+
+services:
+  wlk-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        EXTRAS: ${PACE_WLK_EXTRAS:-cu129,pace,pace-pyannote}
+    image: ${PACE_WLK_IMAGE:-wlk-engine:pace-gpu}
+    restart: unless-stopped
+    gpus: all
+    ports:
+      - "${PACE_WLK_PORT:-8000}:8000"
+    volumes:
+      - hf-cache:/root/.cache/huggingface/hub
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - PACE_GPU_SHARED_SECRET=${PACE_GPU_SHARED_SECRET:?Set PACE_GPU_SHARED_SECRET in .env.pace}
+      - PACE_TTS_URL=http://vieneu-tts:8002
+      - PACE_TTS_API_KEY=${PACE_TTS_API_KEY:-}
+    depends_on:
+      vieneu-tts:
+        condition: service_started
+    networks:
+      - pace-net
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --backend
+      - faster-whisper
+      - --backend-policy
+      - localagreement
+      - --model
+      - ${PACE_ASR_MODEL:-large-v3}
+      - --language
+      - ${PACE_DEFAULT_LANGUAGE:-vi}
+      - --pcm-input
+      - --pace
+      - --pace-segmentation-backend
+      - ${PACE_SEGMENTATION_BACKEND:-auto}
+      - --pace-embedding-model
+      - ${PACE_EMBEDDING_MODEL:-onnx-community/wespeaker-voxceleb-resnet34-LM}
+      - --pace-tts-url
+      - http://vieneu-tts:8002
+      - --pace-tts-model
+      - ${PACE_TTS_MODEL:-vieneu-v3-turbo}
+      - --pace-tts-source-rate
+      - ${PACE_TTS_SOURCE_RATE:-48000}
+      - --pace-tts-output-rate
+      - ${PACE_TTS_OUTPUT_RATE:-24000}
+      - --cors-origins
+      - ${PACE_CORS_ORIGINS:-*}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+
+  vieneu-tts:
+    image: ${VIENEU_TTS_IMAGE:-vieneu-tts:v3-turbo}
+    restart: unless-stopped
+    gpus: all
+    expose:
+      - "8002"
+    volumes:
+      - hf-cache:/root/.cache/huggingface/hub
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TTS_API_KEY=${PACE_TTS_API_KEY:-}
+      - PORT=8002
+    networks:
+      - pace-net
+
+networks:
+  pace-net:
+    driver: bridge
+
+volumes:
+  hf-cache:

@@ -51,6 +51,8 @@ test = [
 ]
 translation = ["nllw"]
 sentence_tokenizer = ["mosestokenizer", "wtpsplit"]
+pace = ["httpx>=0.27", "onnxruntime>=1.18", "scipy>=1.11"]
+pace-pyannote = ["pyannote.audio>=3.3,<4"]
 funasr = ["funasr~=1.4.1"]
 cohere = ["transformers[audio]>=5.27,<6"]
 mlx-whisper = [
