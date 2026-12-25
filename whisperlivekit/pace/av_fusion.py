@@ -10,9 +10,52 @@ import numpy as np
 
 from whisperlivekit.pace.live_turn import VisualTelemetrySample
 from whisperlivekit.pace.schemas import ExternalNoiseSegment
-from whisperlivekit.pace.voiceprint import SAMPLE_RATE, SpeakerEmbedder, cosine_similarity
+from whisperlivekit.pace.voiceprint import (
+    ENROLL_HOP_SECONDS,
+    ENROLL_WINDOW_SECONDS,
+    SAMPLE_RATE,
+    SpeakerEmbedder,
+    WeSpeakerOnnxEmbedder,
+    cosine_similarity,
+    extract_speech_segments,
+    l2_normalize,
+    score_student_prototypes,
+)
 
 MAX_LIP_MODULATION = 10.0
+MIN_EXPAND_SAMPLES = int(0.5 * SAMPLE_RATE)  # 8000 samples (0.5s)
+VAD_STRIP_MIN_S = 1.2
+VAD_MIN_SPEECH_S = 0.45
+VAD_MAX_SPEECH_RATIO = 0.88
+MULTI_WINDOW_EMBED_MIN_S = 4.5
+SESSION_CENTER_SHRINKAGE = 0.5
+SESSION_CENTER_WEIGHT = 0.25
+POSTERIOR_TEMPERATURE = 0.15
+SIGNED_FALLBACK_MARGIN = 0.08
+
+
+def calibrated_confidence(
+    final_scores: dict[str, float],
+    best_sid: Optional[str],
+    best_final: float,
+) -> float:
+    """Compute calibrated posterior confidence in ``[0, 1]`` from fusion scores."""
+    if best_sid is None:
+        return 0.0
+    bf = _finite_float(best_final, default=0.0, low=0.0, high=1.0)
+    if len(final_scores) < 2:
+        return round(bf, 4)
+    vals = [
+        _finite_float(v, default=0.0, low=0.0, high=1.0)
+        for v in final_scores.values()
+    ]
+    top = max(vals)
+    exps = [math.exp(max(-50.0, min(50.0, (v - top) / POSTERIOR_TEMPERATURE))) for v in vals]
+    denom = max(sum(exps), 1e-12)
+    best_val = _finite_float(final_scores.get(best_sid, 0.0), default=0.0, low=0.0, high=1.0)
+    p_post = math.exp(max(-50.0, min(50.0, (best_val - top) / POSTERIOR_TEMPERATURE))) / denom
+    evidence = _finite_float(bf / 0.50, default=0.0, low=0.0, high=1.0)
+    return round(_finite_float(0.40 * bf + 0.60 * p_post * evidence, default=0.0, low=0.0, high=1.0), 4)
 
 
 def _finite_float(
@@ -52,6 +95,7 @@ class FusedSegment:
     second_best_audio_score: float = 0.0
     embedding: Optional[np.ndarray] = None
     audio_scores: dict[str, float] = field(default_factory=dict)
+    raw_audio_scores: dict[str, float] = field(default_factory=dict)
     visual_scores: dict[str, float] = field(default_factory=dict)
     final_scores: dict[str, float] = field(default_factory=dict)
 
@@ -135,6 +179,9 @@ class AudioVisualFusion:
         audio_16k: np.ndarray,
         start_s: float,
         end_s: float,
+        *,
+        safe_left_s: Optional[float] = None,
+        safe_right_s: Optional[float] = None,
     ) -> Optional[np.ndarray]:
         n_samples = int(audio_16k.size)
         if n_samples < 400:
@@ -147,6 +194,30 @@ class AudioVisualFusion:
         seg_rms = float(np.sqrt(np.mean(np.square(seg_audio, dtype=np.float64))))
         if not math.isfinite(seg_rms) or seg_rms < 1e-6:
             return None
+
+        # Safe symmetric expansion for short slices (< 0.5s) clamped by neighboring segments.
+        if seg_audio.size < MIN_EXPAND_SAMPLES:
+            bound_l = (
+                max(0, min(s_idx, int(round(safe_left_s * SAMPLE_RATE))))
+                if safe_left_s is not None
+                else 0
+            )
+            bound_r = (
+                max(e_idx, min(n_samples, int(round(safe_right_s * SAMPLE_RATE))))
+                if safe_right_s is not None
+                else n_samples
+            )
+            avail = bound_r - bound_l
+            target = min(MIN_EXPAND_SAMPLES, avail)
+            if target > seg_audio.size:
+                need = target - seg_audio.size
+                grow_l = min(need // 2, s_idx - bound_l)
+                grow_r = min(need - grow_l, bound_r - e_idx)
+                grow_l = min(need - grow_r, s_idx - bound_l)
+                s_idx -= grow_l
+                e_idx += grow_r
+                seg_audio = audio_16k[s_idx:e_idx]
+
         if seg_audio.size >= 400:
             return seg_audio
         # Guard <400-sample segments by expanding a centered 400-sample window within turn audio.
@@ -160,6 +231,57 @@ class AudioVisualFusion:
         expanded = audio_16k[left:right]
         return expanded if expanded.size >= 400 else None
 
+    @staticmethod
+    def _embed_segment(
+        slice_audio: np.ndarray,
+        embedder: SpeakerEmbedder,
+        *,
+        vad_fn: Optional[Callable[[np.ndarray], list[tuple[int, int]]]] = None,
+    ) -> np.ndarray:
+        work = slice_audio
+        dur_s = work.size / float(SAMPLE_RATE)
+        use_vad = vad_fn is not None or isinstance(embedder, WeSpeakerOnnxEmbedder)
+        if use_vad and dur_s >= VAD_STRIP_MIN_S:
+            try:
+                regions = (
+                    vad_fn(work)
+                    if vad_fn is not None
+                    else extract_speech_segments(work, sample_rate=SAMPLE_RATE)
+                )
+                chunks: list[np.ndarray] = []
+                for rs, re in regions:
+                    s_i = max(0, min(work.size, int(rs)))
+                    e_i = max(s_i, min(work.size, int(re)))
+                    if e_i > s_i:
+                        chunks.append(work[s_i:e_i])
+                if chunks:
+                    speech = np.concatenate(chunks).astype(np.float32)
+                    if (
+                        speech.size >= int(VAD_MIN_SPEECH_S * SAMPLE_RATE)
+                        and speech.size < int(VAD_MAX_SPEECH_RATIO * work.size)
+                    ):
+                        work = speech
+            except Exception:
+                pass
+
+        work_dur_s = work.size / float(SAMPLE_RATE)
+        if work_dur_s >= MULTI_WINDOW_EMBED_MIN_S:
+            win_samp = int(round(ENROLL_WINDOW_SECONDS * SAMPLE_RATE))
+            hop_samp = max(1, int(round(ENROLL_HOP_SECONDS * SAMPLE_RATE)))
+            windows: list[np.ndarray] = []
+            pos = 0
+            while pos + win_samp <= work.size:
+                windows.append(work[pos : pos + win_samp])
+                pos += hop_samp
+            last_end = (pos - hop_samp) + win_samp
+            if work.size - last_end >= min(hop_samp, win_samp // 4):
+                windows.append(work[-win_samp:])
+            if windows:
+                embs = [l2_normalize(embedder.embed(w)) for w in windows]
+                return l2_normalize(np.mean(np.stack(embs, axis=0), axis=0))
+
+        return l2_normalize(embedder.embed(work))
+
     def fuse(
         self,
         *,
@@ -170,6 +292,8 @@ class AudioVisualFusion:
         enrolled_centroids: dict[str, np.ndarray],
         student_names: Optional[dict[str, str]] = None,
         turn_duration_s: Optional[float] = None,
+        enrolled_exemplars: Optional[dict[str, Sequence[np.ndarray]]] = None,
+        vad_fn: Optional[Callable[[np.ndarray], list[tuple[int, int]]]] = None,
     ) -> FusionResult:
         """Fuse audio embeddings and ``±150ms`` visual telemetry across speech segments."""
         arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
@@ -185,27 +309,68 @@ class AudioVisualFusion:
         time_fn = self._select_time_extractor(telemetry, turn_dur_ms)
         names_map = dict(student_names or {})
         registered_ids = set(names_map.keys()) if names_map else None
+        exemplars_map = enrolled_exemplars or {}
 
+        # Precompute session-mean centered centroids for room/channel debiasing.
+        session_mean: Optional[np.ndarray] = None
+        centered_centroids: dict[str, np.ndarray] = {}
+        if len(enrolled_centroids) >= 2:
+            centroid_list = [np.asarray(c, dtype=np.float32).reshape(-1) for c in enrolled_centroids.values()]
+            first_shape = centroid_list[0].shape
+            if first_shape != (0,) and all(c.shape == first_shape for c in centroid_list):
+                session_mean = np.mean(np.stack(centroid_list, axis=0), axis=0).astype(np.float32)
+                for sid, c in enrolled_centroids.items():
+                    c_arr = np.asarray(c, dtype=np.float32).reshape(-1)
+                    centered_centroids[sid] = l2_normalize(c_arr - SESSION_CENTER_SHRINKAGE * session_mean)
+
+        unpacked = [self._unpack_segment(seg) for seg in segments]
         fused_segments: list[FusedSegment] = []
         noise_segments: list[ExternalNoiseSegment] = []
         overlap_duration_s = 0.0
 
-        for raw_seg in segments:
-            start, end, seg_is_overlap, seg_conf = self._unpack_segment(raw_seg)
+        for idx, (start, end, seg_is_overlap, seg_conf) in enumerate(unpacked):
             if end <= start:
                 continue
             seg_duration = end - start
+            safe_left_s = unpacked[idx - 1][1] if idx > 0 else 0.0
+            safe_right_s = unpacked[idx + 1][0] if idx + 1 < len(unpacked) else inferred_dur_s
 
-            # 1. Audio scoring (S_audio)
+            # 1. Audio scoring (S_audio) with multi-prototype bank + session debiasing
             audio_scores: dict[str, float] = {}
+            raw_audio_scores: dict[str, float] = {}
             emb: Optional[np.ndarray] = None
             if embedder is not None and enrolled_centroids:
-                slice_audio = self._extract_embedding_slice(arr, start, end)
+                slice_audio = self._extract_embedding_slice(
+                    arr,
+                    start,
+                    end,
+                    safe_left_s=safe_left_s,
+                    safe_right_s=safe_right_s,
+                )
                 if slice_audio is not None:
-                    emb = embedder.embed(slice_audio)
+                    emb = self._embed_segment(slice_audio, embedder, vad_fn=vad_fn)
+                    emb_centered = (
+                        l2_normalize(emb - SESSION_CENTER_SHRINKAGE * session_mean)
+                        if session_mean is not None and emb.shape == session_mean.shape
+                        else None
+                    )
                     for sid, centroid in enrolled_centroids.items():
-                        sim = cosine_similarity(emb, centroid)
-                        audio_scores[sid] = _finite_float(sim, default=0.0, low=0.0, high=1.0)
+                        proto_raw = score_student_prototypes(
+                            emb,
+                            centroid,
+                            exemplars_map.get(sid, ()),
+                        )
+                        if emb_centered is not None and sid in centered_centroids:
+                            c_raw = cosine_similarity(emb_centered, centered_centroids[sid])
+                            blended = (
+                                (1.0 - SESSION_CENTER_WEIGHT) * proto_raw
+                                + SESSION_CENTER_WEIGHT * c_raw
+                            )
+                        else:
+                            blended = proto_raw
+                        blended_safe = _finite_float(blended, default=0.0, low=-1.0, high=1.0)
+                        raw_audio_scores[sid] = blended_safe
+                        audio_scores[sid] = _finite_float(blended_safe, default=0.0, low=0.0, high=1.0)
 
             sorted_audio = sorted(audio_scores.items(), key=lambda kv: kv[1], reverse=True)
             best_audio_score = sorted_audio[0][1] if sorted_audio else 0.0
@@ -308,6 +473,15 @@ class AudioVisualFusion:
                     best_final = top_score
                     if len(ranked_final) >= 2:
                         second_final = ranked_final[1][1]
+            elif raw_audio_scores:
+                # Signed fallback when all clipped audio scores are <= 0.0 (e.g. noisy low cosine).
+                sorted_raw = sorted(raw_audio_scores.items(), key=lambda kv: kv[1], reverse=True)
+                best_raw = sorted_raw[0][1]
+                second_raw = sorted_raw[1][1] if len(sorted_raw) >= 2 else -1.0
+                if best_raw > 0.0 or (len(sorted_raw) >= 2 and best_raw - second_raw >= SIGNED_FALLBACK_MARGIN):
+                    best_sid = sorted_raw[0][0]
+                    best_final = max(0.0, best_raw)
+                    second_final = max(0.0, second_raw)
 
             # 6. Overlap handling
             dual_audio_ambiguous = (
@@ -339,7 +513,12 @@ class AudioVisualFusion:
                             break
                 overlap_duration_s += seg_duration
 
-            confidence = best_final if best_sid is not None else seg_conf
+            # Never fall back to segmenter speech confidence (1.0) for unknown ("Chưa rõ") speakers.
+            confidence = (
+                calibrated_confidence(final_scores, best_sid, best_final)
+                if best_sid is not None
+                else 0.0
+            )
             fused_segments.append(
                 FusedSegment(
                     start=round(start, 4),
@@ -359,6 +538,7 @@ class AudioVisualFusion:
                     ),
                     embedding=emb,
                     audio_scores=audio_scores,
+                    raw_audio_scores=raw_audio_scores,
                     visual_scores=visual_scores,
                     final_scores=final_scores,
                 )
