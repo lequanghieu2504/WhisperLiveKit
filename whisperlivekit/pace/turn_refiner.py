@@ -19,7 +19,7 @@ from whisperlivekit.config import WhisperLiveKitConfig
 from whisperlivekit.pace.auth import sign_turn_final
 from whisperlivekit.pace.av_fusion import AudioVisualFusion, FusedSegment
 from whisperlivekit.pace.fluency_metrics import compute_response_latency_s, compute_turn_metrics
-from whisperlivekit.pace.live_turn import TurnState
+from whisperlivekit.pace.live_turn import TurnState, is_whisper_hallucination
 from whisperlivekit.pace.schemas import (
     ExternalNoiseSegment,
     StudentMetrics,
@@ -331,6 +331,11 @@ class TurnRefiner:
                     pass
 
             seg_words = getattr(item, "words", None)
+            raw_seg_text = str(getattr(item, "text", "") or "").strip()
+            if not raw_seg_text and seg_words:
+                raw_seg_text = " ".join(str(getattr(w, "word", "") or "").strip() for w in seg_words)
+            if is_whisper_hallucination(raw_seg_text):
+                continue
             if seg_words:
                 for w in seg_words:
                     clean_w = str(getattr(w, "word", "") or "").strip()

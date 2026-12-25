@@ -1632,6 +1632,7 @@
       try { if (rec.clockTimer) clearInterval(rec.clockTimer); } catch (_) {}
       try { if (rec.telTimer) clearInterval(rec.telTimer); } catch (_) {}
       try { if (rec.proc) { rec.proc.onaudioprocess = null; rec.proc.disconnect(); } } catch (_) {}
+      try { if (rec.sink) rec.sink.disconnect(); } catch (_) {}
       try { if (rec.src) rec.src.disconnect(); } catch (_) {}
       try { if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
       try { if (rec.ctx && rec.ctx.state !== "closed") await rec.ctx.close(); } catch (_) {}
@@ -1896,20 +1897,30 @@
 
     async function startEnrollRecording(studentId) {
       hideNotice("speaker");
+      let ctx = null;
+      try {
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        ctx.resume().catch(() => {});
+      } catch (_) {}
+
       try {
         await ensureSession();
       } catch (err) {
+        try { if (ctx && ctx.state !== "closed") await ctx.close(); } catch (_) {}
         showNotice("speaker", err.message, "danger");
         return;
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!ctx || ctx.state === "closed") {
+          ctx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (ctx.state === "suspended") await ctx.resume();
         const src = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const sink = ctx.createGain();
+        sink.gain.value = 0;
         const chunks = [];
         const startTs = performance.now();
 
@@ -1920,9 +1931,10 @@
           pushWaveLevel(computeRms(ds));
         };
         src.connect(proc);
-        proc.connect(ctx.destination);
+        proc.connect(sink);
+        sink.connect(ctx.destination);
 
-        const rec = { sid: studentId, stream, ctx, src, proc, chunks, startTs, timer: null };
+        const rec = { sid: studentId, stream, ctx, src, proc, sink, chunks, startTs, timer: null };
         state.enrollRec = rec;
         $("recDot").className = "rec-dot live";
         $("recStatusText").textContent = `Đang thu giọng mẫu cho ${studentId}…`;
@@ -2113,19 +2125,27 @@
       if (state.enrollRec) return;
       setPhase("connecting");
 
+      let ctx = null;
+      try {
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        ctx.resume().catch(() => {});
+      } catch (_) {}
+
       try {
         await ensureSession();
         const ws = await ensureWsConnected();
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!ctx || ctx.state === "closed") {
+          ctx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (ctx.state === "suspended") await ctx.resume();
         const turnId = `turn-${Date.now()}`;
         state.turnId = turnId;
         state.waveLevels.fill(0);
 
         $("liveCaption").innerHTML = `<span class="caption-placeholder">Đang lắng nghe… hãy bắt đầu nói.</span>`;
         $("liveSpeakerLabel").textContent = "—";
-        $("turnClock").textContent = "00:00";
+        $("turnClock").textContent = "00:00 · — dB";
 
         ws.send(JSON.stringify({
           type: "start_turn",
@@ -2135,12 +2155,13 @@
           language: $("language").value,
         }));
 
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
         const src = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const sink = ctx.createGain();
+        sink.gain.value = 0;
         const startTs = performance.now();
         const mic = {
-          stream, ctx, src, proc,
+          stream, ctx, src, proc, sink,
           pending: new Float32Array(0),
           startTs,
           lastRms: 0,
@@ -2173,11 +2194,13 @@
         };
 
         src.connect(proc);
-        proc.connect(ctx.destination);
+        proc.connect(sink);
+        sink.connect(ctx.destination);
 
         mic.clockTimer = setInterval(() => {
           const elapsedMs = performance.now() - startTs;
-          $("turnClock").textContent = formatTimeMMSS(elapsedMs / 1000);
+          const dbfs = Math.max(-60, Math.round(20 * Math.log10(Math.max(mic.lastRms, 1e-6))));
+          $("turnClock").textContent = `${formatTimeMMSS(elapsedMs / 1000)} · ${dbfs} dB`;
           $("streamCounters").textContent = `${mic.pcmCount} PCM · ${mic.telCount} TEL`;
           if (!mic.heardAudio && !mic.warnedSilent && elapsedMs > 2500) {
             mic.warnedSilent = true;
@@ -2195,6 +2218,7 @@
         setPhase("recording");
         log(`Bắt đầu lượt ${turnId}.`, "ok");
       } catch (err) {
+        try { if (ctx && ctx.state !== "closed") await ctx.close(); } catch (_) {}
         setPhase("idle");
         showNotice("stage", err.message, "danger");
         log(`Lỗi start turn: ${err.message}`, "danger");
@@ -2442,6 +2466,14 @@
     if (window.location.protocol === "http:" || window.location.protocol === "https:") {
       $("serverUrl").value = window.location.origin;
       checkHealth();
+    }
+
+    if (/FBAN|FBAV|Messenger|Zalo/i.test(navigator.userAgent)) {
+      showNotice(
+        "stage",
+        "Bạn đang mở trong trình duyệt Messenger/Zalo (micro thường bị rất nhỏ hoặc bị tắt). Hãy bấm dấu ... → Mở bằng Safari / Chrome để thu âm chuẩn nhất.",
+        "warn"
+      );
     }
 
     const params = new URLSearchParams(window.location.search);

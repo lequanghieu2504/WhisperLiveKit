@@ -46,6 +46,39 @@ LIVE_VP_TELEMETRY_WINDOW_MS = 1500
 SPEECH_RMS_THRESHOLD_DBFS = -45.0
 SILENCE_HANGOVER_SAMPLES = int(0.8 * SAMPLE_RATE)
 MAX_LIP_MODULATION = 10.0
+
+_HALLUCINATION_SUBSTRINGS = (
+    "lalaschool",
+    "subscribe cho kênh",
+    "hãy subscribe",
+    "đăng ký kênh",
+    "ghiền mì gõ",
+    "bỏ lỡ những video hấp dẫn",
+    "trong những video tiếp theo",
+    "cảm ơn các bạn đã theo dõi",
+)
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """Detect common Whisper Vietnamese YouTube-outro hallucinations and repetition loops."""
+    if not text:
+        return False
+    normalized = " ".join(str(text).lower().split())
+    if not normalized:
+        return False
+    for phrase in _HALLUCINATION_SUBSTRINGS:
+        if phrase in normalized:
+            return True
+    words = normalized.split()
+    if len(words) >= 12:
+        counts: dict[str, int] = {}
+        for i in range(len(words) - 2):
+            trigram = f"{words[i]} {words[i + 1]} {words[i + 2]}"
+            c = counts.get(trigram, 0) + 1
+            if c >= 3:
+                return True
+            counts[trigram] = c
+    return False
 MAX_LIP_BOOST = 0.15
 
 
@@ -354,6 +387,20 @@ class TurnState:
         self._last_vp_sample_count: int = 0
         self._voiced_samples_seen: bool = False
         self._silence_samples_after_speech: int = 0
+        self._vac: Optional[Any] = None
+        self._vac_active: bool = False
+        vac_session = getattr(transcription_engine, "vac_session", None) if transcription_engine is not None else None
+        if vac_session is not None:
+            try:
+                from whisperlivekit.silero_vad_iterator import FixedVADIterator, OnnxWrapper
+
+                self._vac = FixedVADIterator(
+                    OnnxWrapper(session=vac_session),
+                    threshold=0.5,
+                    min_silence_duration_ms=600,
+                )
+            except Exception:
+                self._vac = None
 
         self.last_speaker_id: Optional[str] = None
         self.last_speaker_name: Optional[str] = None
@@ -483,10 +530,20 @@ class TurnState:
             if not run_iter:
                 return
             result = self.asr_processor.process_iter()
-            if isinstance(result, tuple) and len(result) >= 1 and result[0]:
-                self.committed_tokens.extend(result[0])
+            new_tokens = list(result[0]) if (isinstance(result, tuple) and len(result) >= 1 and result[0]) else []
+            new_text = " ".join(str(getattr(t, "text", "") or "") for t in new_tokens)
             buf = self.asr_processor.get_buffer()
-            self.unstable_text = str(getattr(buf, "text", "") or "").strip()
+            unstable = str(getattr(buf, "text", "") or "").strip()
+
+            if is_whisper_hallucination(new_text) or is_whisper_hallucination(unstable):
+                self.unstable_text = ""
+                if hasattr(self.asr_processor, "init"):
+                    self.asr_processor.init(offset=audio_end_s)
+                return
+
+            if new_tokens:
+                self.committed_tokens.extend(new_tokens)
+            self.unstable_text = unstable
 
     def _run_voiceprint_step(
         self,
@@ -524,7 +581,15 @@ class TurnState:
 
         rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
         rms_dbfs = 20.0 * math.log10(max(rms, 1e-12))
-        if rms_dbfs > SPEECH_RMS_THRESHOLD_DBFS:
+
+        if self._vac is not None:
+            events = await asyncio.to_thread(self._vac, samples)
+            self._vac_active = bool(self._vac.triggered) or any("start" in ev for ev in events)
+            is_speech = self._vac_active
+        else:
+            is_speech = rms_dbfs > SPEECH_RMS_THRESHOLD_DBFS
+
+        if is_speech:
             if self.first_speech_at is None:
                 self.first_speech_at = float(self._clock())
             self._voiced_samples_seen = True
@@ -532,11 +597,18 @@ class TurnState:
         else:
             self._silence_samples_after_speech += int(samples.size)
 
-        feed_asr = (
-            self.asr_processor is not None
-            and self._voiced_samples_seen
-            and self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES
-        )
+        if self._vac is not None:
+            feed_asr = (
+                self.asr_processor is not None
+                and self._voiced_samples_seen
+                and (self._vac_active or self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES)
+            )
+        else:
+            feed_asr = (
+                self.asr_processor is not None
+                and self._voiced_samples_seen
+                and self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES
+            )
         run_asr_iter = False
         if feed_asr:
             self._samples_since_asr += int(samples.size)
@@ -623,7 +695,10 @@ class TurnState:
         with self._asr_lock:
             result = self.asr_processor.finish()
             if isinstance(result, tuple) and len(result) >= 1 and result[0]:
-                self.committed_tokens.extend(result[0])
+                final_tokens = list(result[0])
+                final_text = " ".join(str(getattr(t, "text", "") or "") for t in final_tokens)
+                if not is_whisper_hallucination(final_text):
+                    self.committed_tokens.extend(final_tokens)
             self.unstable_text = ""
 
     async def end_turn(
