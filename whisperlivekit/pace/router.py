@@ -551,6 +551,12 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                 else:
                     effective_lang = None
 
+                raw_asr = getattr(transcription_engine, "asr", None)
+                asr_min_new_samples = (
+                    int(0.5 * 16000)
+                    if raw_asr is not None and raw_asr.__class__.__name__ == "FasterWhisperASR"
+                    else 0
+                )
                 try:
                     active_turn = TurnState(
                         session_id=session_id,
@@ -561,6 +567,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                         domain_terms=session.domain_terms,
                         transcription_engine=transcription_engine,
                         embedder=embedder,
+                        asr_min_new_samples=asr_min_new_samples,
                     )
                 except ValueError as exc:
                     await _send_ws_error(websocket, "validation_error", str(exc))

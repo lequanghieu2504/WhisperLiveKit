@@ -44,6 +44,7 @@ LIVE_VP_WINDOW_SAMPLES = int(1.5 * SAMPLE_RATE)  # 24000 samples (1.5s)
 LIVE_VP_HOP_SAMPLES = int(0.5 * SAMPLE_RATE)  # 8000 samples (0.5s)
 LIVE_VP_TELEMETRY_WINDOW_MS = 1500
 SPEECH_RMS_THRESHOLD_DBFS = -45.0
+SILENCE_HANGOVER_SAMPLES = int(0.8 * SAMPLE_RATE)
 MAX_LIP_MODULATION = 10.0
 MAX_LIP_BOOST = 0.15
 
@@ -279,6 +280,15 @@ def _create_asr_processor(
     if asr is None or args is None:
         return None
 
+    raw_asr = getattr(asr, "_asr", asr)
+    if raw_asr.__class__.__name__ == "FasterWhisperASR":
+        kargs = getattr(raw_asr, "transcribe_kargs", None)
+        if isinstance(kargs, dict):
+            kargs.setdefault("vad_filter", True)
+            kargs.setdefault("no_speech_threshold", 0.6)
+            kargs.setdefault("compression_ratio_threshold", 2.2)
+            kargs.setdefault("log_prob_threshold", -1.0)
+
     ctx = prompt_context if supports_session_context(args, asr) else None
     return online_factory(args, asr, language=language, context=ctx)
 
@@ -342,6 +352,8 @@ class TurnState:
         self.unstable_text: str = ""
         self._samples_since_asr: int = 0
         self._last_vp_sample_count: int = 0
+        self._voiced_samples_seen: bool = False
+        self._silence_samples_after_speech: int = 0
 
         self.last_speaker_id: Optional[str] = None
         self.last_speaker_name: Optional[str] = None
@@ -512,14 +524,25 @@ class TurnState:
 
         rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
         rms_dbfs = 20.0 * math.log10(max(rms, 1e-12))
-        if self.first_speech_at is None and rms_dbfs > SPEECH_RMS_THRESHOLD_DBFS:
-            self.first_speech_at = float(self._clock())
+        if rms_dbfs > SPEECH_RMS_THRESHOLD_DBFS:
+            if self.first_speech_at is None:
+                self.first_speech_at = float(self._clock())
+            self._voiced_samples_seen = True
+            self._silence_samples_after_speech = 0
+        else:
+            self._silence_samples_after_speech += int(samples.size)
 
-        self._samples_since_asr += int(samples.size)
+        feed_asr = (
+            self.asr_processor is not None
+            and self._voiced_samples_seen
+            and self._silence_samples_after_speech <= SILENCE_HANGOVER_SAMPLES
+        )
         run_asr_iter = False
-        if self.asr_processor is not None and self._samples_since_asr >= self.asr_min_new_samples:
-            self._samples_since_asr = 0
-            run_asr_iter = True
+        if feed_asr:
+            self._samples_since_asr += int(samples.size)
+            if self._samples_since_asr >= self.asr_min_new_samples:
+                self._samples_since_asr = 0
+                run_asr_iter = True
 
         total_samples = len(self.pcm_buffer) // 2
         centroids = session.enrolled_centroids()
@@ -543,7 +566,7 @@ class TurnState:
                     self._last_vp_sample_count = total_samples
 
         tasks: list[Any] = []
-        if self.asr_processor is not None:
+        if feed_asr:
             tasks.append(
                 asyncio.to_thread(self._run_asr_step, samples, self.duration_s, run_asr_iter)
             )

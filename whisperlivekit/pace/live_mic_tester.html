@@ -1905,7 +1905,7 @@
 
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
         const src = ctx.createMediaStreamSource(stream);
@@ -2117,7 +2117,7 @@
         await ensureSession();
         const ws = await ensureWsConnected();
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         const turnId = `turn-${Date.now()}`;
         state.turnId = turnId;
@@ -2144,6 +2144,8 @@
           pending: new Float32Array(0),
           startTs,
           lastRms: 0,
+          heardAudio: false,
+          warnedSilent: false,
           pcmCount: 0,
           telCount: 0,
           clockTimer: null,
@@ -2155,6 +2157,7 @@
           const mono = ev.inputBuffer.getChannelData(0);
           const ds = resampleTo16k(mono, ctx.sampleRate);
           mic.lastRms = computeRms(ds);
+          if (mic.lastRms > 0.005) mic.heardAudio = true;
           pushWaveLevel(mic.lastRms);
 
           const merged = new Float32Array(mic.pending.length + ds.length);
@@ -2173,8 +2176,13 @@
         proc.connect(ctx.destination);
 
         mic.clockTimer = setInterval(() => {
-          $("turnClock").textContent = formatTimeMMSS((performance.now() - startTs) / 1000);
+          const elapsedMs = performance.now() - startTs;
+          $("turnClock").textContent = formatTimeMMSS(elapsedMs / 1000);
           $("streamCounters").textContent = `${mic.pcmCount} PCM · ${mic.telCount} TEL`;
+          if (!mic.heardAudio && !mic.warnedSilent && elapsedMs > 2500) {
+            mic.warnedSilent = true;
+            showNotice("stage", "Chưa nhận được âm thanh từ micro — hãy kiểm tra lại thiết bị mic hoặc nói gần hơn.", "warn");
+          }
         }, 200);
 
         mic.telTimer = setInterval(() => {

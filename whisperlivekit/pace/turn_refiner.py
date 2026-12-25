@@ -311,8 +311,24 @@ class TurnRefiner:
                 continue
 
             no_speech = _finite_float(getattr(item, "no_speech_prob", 0.0), default=0.0, low=0.0, high=1.0)
-            if no_speech > 0.9:
+            if no_speech > 0.85:
                 continue
+            avg_logprob = getattr(item, "avg_logprob", None)
+            if avg_logprob is not None:
+                try:
+                    lp = float(avg_logprob)
+                    if math.isfinite(lp) and no_speech > 0.6 and lp < -0.8:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            compression_ratio = getattr(item, "compression_ratio", None)
+            if compression_ratio is not None:
+                try:
+                    cr = float(compression_ratio)
+                    if math.isfinite(cr) and cr > 2.4:
+                        continue
+                except (TypeError, ValueError):
+                    pass
 
             seg_words = getattr(item, "words", None)
             if seg_words:
@@ -411,7 +427,11 @@ class TurnRefiner:
                 initial_prompt=initial_prompt,
                 beam_size=5,
                 word_timestamps=True,
-                condition_on_previous_text=True,
+                condition_on_previous_text=False,
+                vad_filter=True,
+                no_speech_threshold=0.6,
+                compression_ratio_threshold=2.2,
+                log_prob_threshold=-1.0,
             )
             raw_segments = list(segments_iter)
 
