@@ -35,6 +35,10 @@ from whisperlivekit.pace.segmentation import (
     create_segmenter,
 )
 from whisperlivekit.pace.session_store import DefenseSession
+from whisperlivekit.pace.speaker_refiner import (
+    refine_with_in_turn_anchors,
+    smooth_short_bursts,
+)
 from whisperlivekit.pace.voiceprint import (
     EMA_MIN_BEST_SCORE,
     EMA_MIN_DURATION_S,
@@ -42,6 +46,10 @@ from whisperlivekit.pace.voiceprint import (
     SpeakerEmbedder,
     maybe_adapt_ema,
 )
+
+EXEMPLAR_MIN_DURATION_S = 2.5
+EXEMPLAR_MIN_BEST_SCORE = 0.45
+EXEMPLAR_MIN_MARGIN = 0.18
 from whisperlivekit.timed_objects import PUNCTUATION_MARKS
 
 logger = logging.getLogger(__name__)
@@ -430,23 +438,111 @@ class TurnRefiner:
             return self._tokens_to_words(turn_state.committed_tokens, duration_s)
 
         # Materialize lazy generator INSIDE lock so CTranslate2 model is never accessed concurrently.
+        transcribe_kwargs: dict[str, Any] = {
+            "language": effective_lang,
+            "initial_prompt": initial_prompt,
+            "beam_size": 5,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
+        }
+        try:
+            sig_params = inspect.signature(resolved.model.transcribe).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        optional_kwargs: dict[str, Any] = {
+            "vad_filter": True,
+            "vad_parameters": {
+                "threshold": 0.35,
+                "min_speech_duration_ms": 150,
+                "min_silence_duration_ms": 350,
+                "speech_pad_ms": 400,
+            },
+            "repetition_penalty": 1.1,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.2,
+            "log_prob_threshold": -1.0,
+            "hallucination_silence_threshold": 1.0,
+        }
+        if session.domain_terms:
+            optional_kwargs["hotwords"] = ", ".join(session.domain_terms)
+        for key, val in optional_kwargs.items():
+            if key in sig_params:
+                transcribe_kwargs[key] = val
+
         with resolved.lock:
-            segments_iter, _info = resolved.model.transcribe(
-                audio_16k,
-                language=effective_lang,
-                initial_prompt=initial_prompt,
-                beam_size=5,
-                word_timestamps=True,
-                condition_on_previous_text=False,
-                vad_filter=True,
-                vad_parameters={"threshold": 0.35, "min_speech_duration_ms": 150, "speech_pad_ms": 400},
-                no_speech_threshold=0.6,
-                compression_ratio_threshold=2.2,
-                log_prob_threshold=-1.0,
-            )
+            segments_iter, _info = resolved.model.transcribe(audio_16k, **transcribe_kwargs)
             raw_segments = list(segments_iter)
 
         return self._segments_to_words(raw_segments, duration_s)
+
+    @staticmethod
+    def _refine_segments_with_asr_boundaries(
+        segments: Sequence[AudioSegment],
+        words: Sequence[WordTimestamp],
+        duration_s: float,
+        *,
+        min_split_seg_s: float = 1.4,
+        min_clause_s: float = 0.55,
+        pause_split_s: float = 0.35,
+    ) -> list[AudioSegment]:
+        if not segments or not words:
+            return list(segments)
+
+        refined: list[AudioSegment] = []
+        for seg in segments:
+            if seg.is_overlap or seg.duration_s < min_split_seg_s:
+                refined.append(seg)
+                continue
+
+            seg_words = [
+                w
+                for w in words
+                if seg.start <= 0.5 * (w.start + w.end) <= seg.end
+            ]
+            if len(seg_words) < 2:
+                refined.append(seg)
+                continue
+
+            cut_points: list[float] = []
+            last_cut = seg.start
+            for idx in range(len(seg_words) - 1):
+                cur_w = seg_words[idx]
+                nxt_w = seg_words[idx + 1]
+                is_punct = _ends_with_sentence_punctuation(cur_w.word)
+                is_pause = (nxt_w.start - cur_w.end) >= pause_split_s
+                if not (is_punct or is_pause):
+                    continue
+                cut_t = min(max(cur_w.end, 0.5 * (cur_w.end + nxt_w.start)), nxt_w.start)
+                if (cut_t - last_cut) >= min_clause_s and (seg.end - cut_t) >= min_clause_s:
+                    cut_points.append(max(0.0, min(duration_s, cut_t)))
+                    last_cut = cut_t
+
+            if not cut_points:
+                refined.append(seg)
+                continue
+
+            cur_start = seg.start
+            for cp in cut_points:
+                refined.append(
+                    AudioSegment(
+                        start=cur_start,
+                        end=cp,
+                        is_overlap=False,
+                        speaker_label=seg.speaker_label,
+                        confidence=seg.confidence,
+                    )
+                )
+                cur_start = cp
+            refined.append(
+                AudioSegment(
+                    start=cur_start,
+                    end=seg.end,
+                    is_overlap=False,
+                    speaker_label=seg.speaker_label,
+                    confidence=seg.confidence,
+                )
+            )
+        return refined
 
     def _run_segmentation_sync(self, audio_16k: np.ndarray) -> list[AudioSegment]:
         try:
@@ -648,8 +744,6 @@ class TurnRefiner:
                 seg.student_id is None
                 or seg.is_overlap
                 or seg.embedding is None
-                or seg.duration_s < EMA_MIN_DURATION_S
-                or seg.best_audio_score < EMA_MIN_BEST_SCORE
             ):
                 continue
             centroid = current_centroids.get(seg.student_id)
@@ -660,6 +754,22 @@ class TurnRefiner:
                 student_audio_score = seg.audio_scores.get(seg.student_id, 0.0)
                 if student_audio_score + 1e-9 < max_audio_score:
                     continue
+
+            # Room-adapted exemplar collection (works even at lower noisy-room cosines)
+            margin = float(seg.best_audio_score) - float(seg.second_best_audio_score)
+            if (
+                seg.duration_s >= EXEMPLAR_MIN_DURATION_S
+                and seg.best_audio_score >= EXEMPLAR_MIN_BEST_SCORE
+                and margin + 1e-9 >= EXEMPLAR_MIN_MARGIN
+            ):
+                session.add_session_exemplar(seg.student_id, seg.embedding)
+
+            # Strict 5-gate base centroid EMA adaptation
+            if (
+                seg.duration_s < EMA_MIN_DURATION_S
+                or seg.best_audio_score < EMA_MIN_BEST_SCORE
+            ):
+                continue
             adapted = maybe_adapt_ema(
                 centroid,
                 seg.embedding,
@@ -755,6 +865,7 @@ class TurnRefiner:
 
         telemetry = turn_state._snapshot_visual_telemetry()
         centroids = session.enrolled_centroids()
+        exemplars = session.enrolled_exemplars()
         student_names = session.student_names()
 
         words, raw_segments = await asyncio.gather(
@@ -774,6 +885,12 @@ class TurnRefiner:
             w_start = max(0.0, words[0].start)
             w_end = min(max(duration_s, w_start + 0.05), max(w_start + 0.05, words[-1].end))
             segments_for_fusion = [AudioSegment(start=w_start, end=w_end)]
+        else:
+            segments_for_fusion = self._refine_segments_with_asr_boundaries(
+                segments_for_fusion,
+                words,
+                duration_s,
+            )
 
         fusion_result = await asyncio.to_thread(
             self.av_fusion.fuse,
@@ -784,7 +901,11 @@ class TurnRefiner:
             enrolled_centroids=centroids,
             student_names=student_names,
             turn_duration_s=duration_s,
+            enrolled_exemplars=exemplars,
         )
+
+        refined_segments = refine_with_in_turn_anchors(fusion_result.segments, student_names)
+        refined_segments = smooth_short_bursts(refined_segments, student_names)
 
         # Filter words falling inside external_noise_segments
         speech_words = [
@@ -792,11 +913,11 @@ class TurnRefiner:
         ]
 
         utterances: list[TurnUtterance] = []
-        if speech_words and fusion_result.segments:
+        if speech_words and refined_segments:
             aligned = [
                 _AlignedWord(
                     word=w,
-                    segment=(seg := self._match_word_to_segment(w, fusion_result.segments)),
+                    segment=(seg := self._match_word_to_segment(w, refined_segments)),
                     student_id=seg.student_id,
                     student_name=seg.student_name,
                     confidence=seg.confidence,
@@ -809,8 +930,8 @@ class TurnRefiner:
             smoothed = self._smooth_by_sentence_boundaries(aligned, student_names)
             utterances = self._coalesce_utterances(smoothed)
 
-        # Run controlled EMA adaptation on pre-smoothing clean single-speaker fused segments
-        self._run_ema_adaptation(fusion_result.segments, session)
+        # Run controlled EMA adaptation & room-exemplar capture on pre-smoothing clean segments
+        self._run_ema_adaptation(refined_segments, session)
 
         first_speech_offset = (
             turn_state.first_speech_at - turn_state.started_at
