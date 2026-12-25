@@ -253,7 +253,7 @@ async def test_lazy_generator_held_inside_lock_and_concurrent_serialization():
     assert max_concurrent_inside == 1
     assert captured_kwargs[0]["beam_size"] == 5
     assert captured_kwargs[0]["word_timestamps"] is True
-    assert captured_kwargs[0]["condition_on_previous_text"] is True
+    assert captured_kwargs[0]["condition_on_previous_text"] is False
     assert captured_kwargs[0]["language"] is None  # "auto" normalized to None
     assert "Explain Paxos" in (captured_kwargs[0]["initial_prompt"] or "")
 
