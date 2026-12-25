@@ -46,13 +46,13 @@ from whisperlivekit.pace.voiceprint import (
     SpeakerEmbedder,
     maybe_adapt_ema,
 )
+from whisperlivekit.timed_objects import PUNCTUATION_MARKS
+
+logger = logging.getLogger(__name__)
 
 EXEMPLAR_MIN_DURATION_S = 2.5
 EXEMPLAR_MIN_BEST_SCORE = 0.45
 EXEMPLAR_MIN_MARGIN = 0.18
-from whisperlivekit.timed_objects import PUNCTUATION_MARKS
-
-logger = logging.getLogger(__name__)
 
 _PUNCT_SPACE_RE = re.compile(r"\s+([,.;:!?。！？])")
 _TRAILING_QUOTE_CHARS = "\"')]}»”’"
