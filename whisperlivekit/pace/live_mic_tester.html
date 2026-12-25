@@ -1096,7 +1096,7 @@
         </div>
         <span id="enrolledSummary" class="tag font-mono">0/2 đã thu</span>
       </div>
-      <p class="rail-hint">Đổi tên rồi bấm <strong>Thu giọng 5s</strong> để máy nhớ giọng từng người. Phiên tự tạo khi bạn bắt đầu.</p>
+      <p class="rail-hint">Ngồi đúng khoảng cách sẽ nói thật, bấm <strong>Thu giọng 5s</strong> tự nhiên — bấm <strong>+ Bổ sung</strong> để thêm mẫu giọng hỏi/ồn.</p>
 
       <div id="speakerNotice" class="notice-bar" role="status">
         <span id="speakerNoticeText"></span>
@@ -1104,6 +1104,11 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
+
+      <button id="btnMicCheck" class="btn btn-sm add-speaker-btn" type="button" style="margin-bottom:8px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3m4-7v11m4-14v18m4-13v7m4-10v13m4-8v3"/></svg>
+        <span>Kiểm tra phòng &amp; mic (3s)</span>
+      </button>
 
       <div id="speakerList" class="speaker-list"></div>
 
@@ -1650,9 +1655,32 @@
         const ms = Math.round(performance.now() - t0);
         if (res.ok) {
           state.healthOk = true;
-          $("healthDot").className = "dot ok";
-          $("healthLabel").textContent = `Server OK · ${ms}ms`;
-          log(`Health OK (${ms}ms): ${url}`, "ok");
+          let label = `Server OK · ${ms}ms`;
+          let dotCls = "dot ok";
+          let titleText = `Health OK (${ms}ms)`;
+          try {
+            const stRes = await fetch(`${baseUrl()}/api/v1/pace/status`);
+            if (stRes.ok) {
+              const st = await stRes.json();
+              const seg = st.segmenter_active || st.segmenter_configured || "?";
+              const embShort = String(st.embedding_model || "").includes("293") ? "resnet293" : (String(st.embedding_model || "").includes("34") ? "resnet34" : "");
+              const isCuda = (st.embedder_providers || []).some((p) => String(p).includes("CUDA"));
+              const parts = ["Server OK", seg];
+              if (embShort) parts.push(embShort);
+              if (st.embedder_providers && st.embedder_providers.length) parts.push(isCuda ? "CUDA" : "CPU");
+              label = parts.join(" · ");
+              if (seg === "silero" && st.segmenter_fallback_reason) {
+                dotCls = "dot warn";
+                titleText = `Pyannote fallback sang Silero: ${st.segmenter_fallback_reason}`;
+              } else {
+                titleText = `${label} (${ms}ms)`;
+              }
+            }
+          } catch (_) {}
+          $("healthDot").className = dotCls;
+          $("healthLabel").textContent = label;
+          $("btnHealth").title = titleText;
+          log(`Health OK (${ms}ms): ${label}`, "ok");
         } else {
           state.healthOk = false;
           $("healthDot").className = "dot danger";
@@ -1664,6 +1692,81 @@
         $("healthDot").className = "dot danger";
         $("healthLabel").textContent = "Mất kết nối";
         log(`Không kết nối được ${url}: ${err.message}`, "danger");
+      }
+    }
+
+    async function acquireMicStream() {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, autoGainControl: true },
+        });
+      } catch (_) {
+        return await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    }
+
+    async function runMicCheck() {
+      if (state.enrollRec || state.phase !== "idle") return;
+      hideNotice("speaker");
+      const btn = $("btnMicCheck");
+      btn.disabled = true;
+      const oldHtml = btn.innerHTML;
+      btn.textContent = "Đang đo phòng (3.0s)…";
+      let ctx = null;
+      let stream = null;
+      let rec = null;
+      try {
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        ctx.resume().catch(() => {});
+        stream = await acquireMicStream();
+        if (ctx.state === "suspended") await ctx.resume();
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const sink = ctx.createGain();
+        sink.gain.value = 0;
+        const chunks = [];
+        proc.onaudioprocess = (ev) => {
+          const ds = resampleTo16k(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
+          chunks.push(ds);
+          pushWaveLevel(computeRms(ds));
+        };
+        src.connect(proc);
+        proc.connect(sink);
+        sink.connect(ctx.destination);
+        rec = { stream, ctx, src, proc, sink, chunks, timer: null };
+        await new Promise((r) => setTimeout(r, 3000));
+        await releaseMic(rec);
+        rec = null;
+
+        const wavBlob = encodeWav16k(concatFloat32(chunks));
+        const form = new FormData();
+        form.append("file", wavBlob, "mic_check.wav");
+        const token = await issueJwtIfNeeded("pace:session pace:enroll");
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch(`${baseUrl()}/api/v1/pace/mic-check`, { method: "POST", headers, body: form });
+        const text = await res.text();
+        if (!res.ok) {
+          showNotice("speaker", `Kiểm tra phòng lỗi HTTP ${res.status}: ${text}`, "warn");
+          return;
+        }
+        const d = JSON.parse(text);
+        const snrText = d.snr_db == null ? "—" : `${d.snr_db} dB`;
+        const clipPct = `${(Number(d.clipping_ratio || 0) * 100).toFixed(1)}%`;
+        const kind = d.status === "good" ? "ok" : (d.status === "noisy" && d.snr_db != null && d.snr_db < 5 ? "danger" : "warn");
+        showNotice("speaker", `RMS ${d.raw_rms_dbfs} dBFS · SNR ${snrText} · Clip ${clipPct} — ${d.advice}`, kind);
+        log(`Mic check [${d.status}]: RMS=${d.raw_rms_dbfs}dBFS SNR=${snrText} clip=${clipPct}`, kind === "ok" ? "ok" : "warn");
+      } catch (err) {
+        if (rec) await releaseMic(rec);
+        else {
+          try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+          try { if (ctx && ctx.state !== "closed") await ctx.close(); } catch (_) {}
+        }
+        showNotice("speaker", `Không kiểm tra được micro: ${err.message}`, "danger");
+      } finally {
+        state.waveLevels.fill(0);
+        drawWaveform();
+        btn.disabled = false;
+        btn.innerHTML = oldHtml;
       }
     }
 
@@ -1833,6 +1936,9 @@
         const btnDisabled = (state.enrollRec && !isRec) || state.phase !== "idle";
         const btnClass = isRec ? "btn btn-sm btn-recording" : s.enrolled ? "btn btn-sm" : "btn btn-sm btn-primary";
         const btnLabel = isRec ? "Dừng & Lưu" : s.enrolled ? "Thu lại" : "Thu giọng 5s";
+        const appendBtn = s.enrolled && !isRec
+          ? `<button class="btn btn-sm btn-append" type="button" ${btnDisabled ? "disabled" : ""} title="Bổ sung thêm mẫu giọng (vd giọng hỏi hoặc ở vị trí khác)">+ Bổ sung</button>`
+          : "";
 
         const removeBtn = !locked && state.students.length > 1
           ? `<button class="btn btn-icon btn-ghost btn-remove" type="button" aria-label="Xóa ${escapeHtml(s.student_name)}" style="width:28px;height:28px;">
@@ -1862,7 +1968,10 @@
           </div>
           <div class="speaker-bottom">
             ${statusHtml}
-            <button class="${btnClass} btn-enroll" type="button" ${btnDisabled ? "disabled" : ""}>${btnLabel}</button>
+            <div style="display:flex; gap:6px;">
+              ${appendBtn}
+              <button class="${btnClass} btn-enroll" type="button" ${btnDisabled ? "disabled" : ""}>${btnLabel}</button>
+            </div>
           </div>
           ${isRec ? `<div class="enroll-progress"><div class="enroll-progress-fill" data-progress></div></div>` : ""}
           ${avRow}
@@ -1888,14 +1997,18 @@
 
         row.querySelector(".btn-enroll").addEventListener("click", () => {
           if (isRec) stopAndUploadEnroll();
-          else startEnrollRecording(s.student_id);
+          else startEnrollRecording(s.student_id, false);
         });
+        const btnAppend = row.querySelector(".btn-append");
+        if (btnAppend) {
+          btnAppend.addEventListener("click", () => startEnrollRecording(s.student_id, true));
+        }
 
         list.appendChild(row);
       });
     }
 
-    async function startEnrollRecording(studentId) {
+    async function startEnrollRecording(studentId, appendMode = false) {
       hideNotice("speaker");
       let ctx = null;
       try {
@@ -1912,7 +2025,7 @@
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await acquireMicStream();
         if (!ctx || ctx.state === "closed") {
           ctx = new (window.AudioContext || window.webkitAudioContext)();
         }
@@ -1934,7 +2047,7 @@
         proc.connect(sink);
         sink.connect(ctx.destination);
 
-        const rec = { sid: studentId, stream, ctx, src, proc, sink, chunks, startTs, timer: null };
+        const rec = { sid: studentId, append: Boolean(appendMode), stream, ctx, src, proc, sink, chunks, startTs, timer: null };
         state.enrollRec = rec;
         $("recDot").className = "rec-dot live";
         $("recStatusText").textContent = `Đang thu giọng mẫu cho ${studentId}…`;
@@ -1969,6 +2082,7 @@
       const wavBlob = encodeWav16k(samples);
       const form = new FormData();
       form.append("student_id", rec.sid);
+      if (rec.append) form.append("append", "true");
       form.append("file", wavBlob, `${rec.sid}.wav`);
 
       const token = await issueJwtIfNeeded("pace:session pace:enroll", state.sessionId);
@@ -2101,6 +2215,14 @@
           state.waveLevels.fill(0);
           drawWaveform();
           await renderTurnFinal(msg);
+        } else if (msg.type === "heartbeat" || msg.type === "pong") {
+          // Keepalive frame over Cloudflare Quick Tunnel
+        } else if (msg.type === "finalizing_progress") {
+          const sec = (Number(msg.elapsed_ms || 0) / 1000).toFixed(1);
+          $("recStatusText").textContent = `Đang tách giọng & phân tích (Pass 2)… ${sec}s`;
+        } else if (msg.type === "turn_warning") {
+          showNotice("stage", msg.detail || "Lượt nói khá dài — nên chốt lượt sớm.", "warn");
+          log(`Turn warning [${msg.code}]: ${msg.detail || ""}`, "warn");
         } else if (msg.type === "error") {
           showNotice("stage", `${msg.code}: ${msg.detail}`, "danger");
           log(`WS Error [${msg.code}]: ${msg.detail}`, "danger");
@@ -2134,7 +2256,7 @@
       try {
         await ensureSession();
         const ws = await ensureWsConnected();
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await acquireMicStream();
         if (!ctx || ctx.state === "closed") {
           ctx = new (window.AudioContext || window.webkitAudioContext)();
         }
@@ -2278,10 +2400,15 @@
       state.lastTurnFinal = turnFinal;
       const sigRes = await verifyTurnFinalSignature(turnFinal);
       const sigTag = $("sigTag");
+      const noiseCount = (turnFinal.payload?.external_noise_segments || []).length;
       if (sigRes.show) {
         sigTag.style.display = "inline-flex";
         sigTag.className = `tag ${sigRes.cls}`;
-        sigTag.textContent = sigRes.label;
+        sigTag.textContent = noiseCount > 0 ? `${sigRes.label} · Đã lọc ${noiseCount} đoạn ồn` : sigRes.label;
+      } else if (noiseCount > 0) {
+        sigTag.style.display = "inline-flex";
+        sigTag.className = "tag";
+        sigTag.textContent = `Đã lọc ${noiseCount} đoạn ồn ngoài phòng`;
       } else {
         sigTag.style.display = "none";
       }
@@ -2312,8 +2439,11 @@
       } else {
         uList.innerHTML = utts.map((u) => {
           const color = speakerColor(u.student_id);
+          const ovlNames = (u.overlap_speakers || []).map(
+            (id) => state.students.find((s) => s.student_id === id)?.student_name || id
+          );
           const ovlTag = u.is_overlap
-            ? `<span class="tag danger">Nói chồng: ${escapeHtml((u.overlap_speakers || []).join(", "))}</span>`
+            ? `<span class="tag danger">Nói chồng: ${escapeHtml(ovlNames.join(", "))}</span>`
             : "";
           const words = (u.words || []).map((w) =>
             `<span class="word-chip" title="${Number(w.start).toFixed(2)}–${Number(w.end).toFixed(2)}s · p=${Number(w.prob).toFixed(2)}">${escapeHtml(w.word)}</span>`
@@ -2417,6 +2547,7 @@
     $("speakerNoticeClose").addEventListener("click", () => hideNotice("speaker"));
     $("stageNoticeClose").addEventListener("click", () => hideNotice("stage"));
 
+    $("btnMicCheck").addEventListener("click", runMicCheck);
     $("btnAddSpeaker").addEventListener("click", () => {
       if (state.sessionId) return;
       const idx = state.nextIdx++;
