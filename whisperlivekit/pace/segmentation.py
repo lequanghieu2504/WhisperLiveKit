@@ -491,7 +491,28 @@ class PyannoteSegmenter:
         p_overlap_g[valid] = overlap_sum[valid] / counts[valid]
         conf_g[valid] = conf_sum[valid] / counts[valid]
         is_change = np.zeros(total_frames, dtype=bool)
-        is_change[valid] = (change_votes[valid] / counts[valid]) >= 0.5
+        radius = max(1, int(round(0.10 / frame_dt)))
+        change_density = np.zeros(total_frames, dtype=np.float64)
+        for g in range(total_frames):
+            if not valid[g]:
+                continue
+            lo = max(0, g - radius)
+            hi = min(total_frames, g + radius + 1)
+            change_density[g] = float(np.sum(change_votes[lo:hi])) / max(counts[g], 1.0)
+
+        min_sep = max(1, int(round(self.min_segment_s / frame_dt)))
+        above = np.flatnonzero(change_density >= 0.35)
+        if above.size > 0:
+            clusters: list[list[int]] = [[int(above[0])]]
+            for idx in above[1:]:
+                idx_int = int(idx)
+                if idx_int - clusters[-1][-1] <= min_sep:
+                    clusters[-1].append(idx_int)
+                else:
+                    clusters.append([idx_int])
+            for cluster in clusters:
+                best_g = max(cluster, key=lambda g_idx: (change_density[g_idx], -g_idx))
+                is_change[best_g] = True
 
         raw: list[AudioSegment] = []
         speaker_turn_idx = 0
