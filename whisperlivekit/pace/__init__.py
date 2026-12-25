@@ -39,6 +39,10 @@ from whisperlivekit.pace.session_store import (
     StudentNotFoundError,
     StudentProfile,
 )
+from whisperlivekit.pace.speaker_refiner import (
+    refine_with_in_turn_anchors,
+    smooth_short_bursts,
+)
 from whisperlivekit.pace.tts_proxy import (
     PcmDownsampler,
     sanitize_text_for_speech,
@@ -97,11 +101,13 @@ __all__ = [
     "issue_gpu_token",
     "maybe_adapt_ema",
     "pace_router",
+    "refine_with_in_turn_anchors",
     "resolve_shared_secret",
     "rms_normalize",
     "sanitize_text_for_speech",
     "score_student_prototypes",
     "sign_turn_final",
+    "smooth_short_bursts",
     "tts_router",
     "verify_gpu_token",
 ]
