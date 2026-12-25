@@ -28,7 +28,12 @@ from whisperlivekit.pace.schemas import (
     TurnUtterance,
     WordTimestamp,
 )
-from whisperlivekit.pace.segmentation import AudioSegment, TurnSegmenter, create_segmenter
+from whisperlivekit.pace.segmentation import (
+    AudioSegment,
+    SileroChangePointSegmenter,
+    TurnSegmenter,
+    create_segmenter,
+)
 from whisperlivekit.pace.session_store import DefenseSession
 from whisperlivekit.pace.voiceprint import (
     EMA_MIN_BEST_SCORE,
@@ -444,7 +449,17 @@ class TurnRefiner:
         return self._segments_to_words(raw_segments, duration_s)
 
     def _run_segmentation_sync(self, audio_16k: np.ndarray) -> list[AudioSegment]:
-        return self.segmenter.segment(audio_16k, sample_rate=SAMPLE_RATE)
+        try:
+            return self.segmenter.segment(audio_16k, sample_rate=SAMPLE_RATE)
+        except Exception as exc:
+            if getattr(self.segmenter, "name", "") == "pyannote":
+                logger.warning(
+                    "Pyannote segmentation failed at runtime (%s); falling back to SileroChangePointSegmenter",
+                    exc,
+                )
+                self.segmenter = SileroChangePointSegmenter(embedder=self.embedder)
+                return self.segmenter.segment(audio_16k, sample_rate=SAMPLE_RATE)
+            raise
 
     @staticmethod
     def _word_in_noise(

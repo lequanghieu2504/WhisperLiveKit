@@ -662,12 +662,27 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     pass
                 await _stop_pass1_worker()
                 refiner = _get_turn_refiner(websocket, cfg) or refiner
-                turn_final = await active_turn.end_turn(
-                    session,
-                    refiner=refiner,
-                    secret=cfg.pace_shared_secret,
-                    dev_no_auth=cfg.pace_dev_no_auth,
-                )
+                ending_turn = active_turn
+                try:
+                    turn_final = await ending_turn.end_turn(
+                        session,
+                        refiner=refiner,
+                        secret=cfg.pace_shared_secret,
+                        dev_no_auth=cfg.pace_dev_no_auth,
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "PACE Pass 2 end_turn failed (session_id=%s, turn_id=%s)",
+                        session_id,
+                        ending_turn.turn_id,
+                    )
+                    active_turn = None
+                    await _send_json_locked({
+                        "type": "error",
+                        "code": "turn_refiner_error",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    })
+                    continue
                 active_turn = None
                 await _send_json_locked(turn_final.model_dump(mode="json"))
 

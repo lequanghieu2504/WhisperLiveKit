@@ -199,6 +199,30 @@ def _merge_and_filter_segments(
     return filtered
 
 
+def _ensure_torchaudio_pyannote_compat() -> None:
+    """Restore attributes removed in torchaudio 2.9+ so pyannote.audio 3.x can import."""
+    try:
+        import torchaudio
+    except Exception:
+        return
+    if not hasattr(torchaudio, "AudioMetaData"):
+        @dataclass
+        class AudioMetaData:
+            sample_rate: int = SAMPLE_RATE
+            num_frames: int = 0
+            num_channels: int = 1
+            bits_per_sample: int = 16
+            encoding: str = "PCM_S"
+
+        torchaudio.AudioMetaData = AudioMetaData  # type: ignore[attr-defined]
+    if not hasattr(torchaudio, "list_audio_backends"):
+        torchaudio.list_audio_backends = lambda: ["soundfile"]  # type: ignore[attr-defined]
+    if not hasattr(torchaudio, "get_audio_backend"):
+        torchaudio.get_audio_backend = lambda: "soundfile"  # type: ignore[attr-defined]
+    if not hasattr(torchaudio, "set_audio_backend"):
+        torchaudio.set_audio_backend = lambda _backend: None  # type: ignore[attr-defined]
+
+
 class PyannoteSegmenter:
     """Turn segmenter backed by ``pyannote/segmentation-3.0`` powerset decoding."""
 
@@ -283,6 +307,7 @@ class PyannoteSegmenter:
                 )
 
             import torch
+            _ensure_torchaudio_pyannote_compat()
             from pyannote.audio import Inference, Model
 
             from_pretrained_sig = inspect.signature(Model.from_pretrained)
