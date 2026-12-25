@@ -128,12 +128,12 @@
 | **Chặng 1** | Config, Auth, Schemas, Session Store & Multi-Embedding Enrollment | `config.py`, `parse_args.py` (`--pace*`); `auth.py` (HMAC-SHA256 `gpuToken` + canonical `sign_turn_final`); `schemas.py`; `voiceprint.py` (`-20 dBFS`, WeSpeaker ONNX + `FakeSpeakerEmbedder`, Silero VAD enrollment QC `>= 3s`, `similar_pairs > 0.72`, EMA gating); `session_store.py` (thread-safe + TTL) | **Hoàn tất** |
 | **Chặng 2** | WebSocket Turn-Based & Live Pass 1 Streaming | `live_turn.py` (`TurnState`, PCM buffer, 10fps `visual_telemetry`, `SessionASRProxy` <=1000 chars, live voiceprint 1.5s + lip boost -> `live_update`); `router.py` (REST CRUD + `/enroll` WAV/WebM/PCM + WS đa lượt `start_turn`/`end_turn`/`cancel_turn`); `basic_server.py` (`pace_router`, `expose_headers=["X-Audio-Format"]`) | **Hoàn tất** |
 | **Chặng 3** | Pass 2 Chốt Lượt — Full-Turn ASR, Segmentation & Audio-Visual Late Fusion | `segmentation.py` (`PyannoteSegmenter` + `SileroChangePointSegmenter` fallback); `av_fusion.py` (`±150ms`, `0.80`/`0.45`/`1.0`, `overlap`, `external_noise`); `turn_refiner.py` (song song `faster-whisper` `beam_size=5` `word_timestamps=True` + segmenter + AV fusion + sentence smoothing + EMA + `student_metrics` cơ bản + `silent_students` + signed `turn_final`); smoke test model thật | **Hoàn tất** |
-| **Chặng 4** | Mở rộng `student_metrics` & Phân tích Lưu loát / Hành vi | Mở rộng `student_metrics`: phân tích độ lưu loát (fluency), tốc độ nói (WPM / syllables-per-sec), tỷ lệ ngắt nghỉ & ngập ngừng (pause/hesitation ratio, filler/gap distribution) và chỉ số hành vi chi tiết từ `visual_telemetry` (`gaze_forward` ratio, `lip_modulation` engagement, turn-taking balance) | Tiếp theo |
-| **Chặng 5** | Tích hợp TTS, Tối ưu GPU/Production & E2E với `PACE-BE` / `PACE-FE` | Tích hợp TTS sidecar (`--pace-tts-url`, header `X-Audio-Format`), tối ưu GPU/production (CUDA ONNXRuntime & CTranslate2 float16, memory/concurrency tuning, Docker/containerization) & kiểm thử E2E thực tế với `PACE-BE` (.NET 9) và `PACE-FE` (Next.js 14) | Chưa triển khai |
+| **Chặng 4** | Mở rộng `student_metrics` & TTS Streaming Proxy | `schemas.py` (`PauseEvent`, `FillerEvent`, `VoicedHesitationEvent`, `TtsStreamRequest`, mở rộng `StudentMetrics`); `fluency_metrics.py` (`response_latency_s`, intra-speaker pauses, text fillers + lặp từ + voiced hesitations, `wpm`/`articulation_wpm`, `energy_db`, `eye_contact_ratio`, `lip_engagement`, `share_ratio`); `tts_proxy.py` (`POST /api/v1/tts/stream`, sanitize markdown/URL, `PcmDownsampler` 48kHz→24kHz Int16 mono, `X-Audio-Format`) | **Hoàn tất** |
+| **Chặng 5** | Đóng gói Docker GPU & Benchmark Ablation 3 Cấp Độ | `pyproject.toml` extras (`pace`, `pace-pyannote`); `compose.pace.yml` & `.env.pace.example` (1 GPU, 2 container `wlk-engine` + `vieneu-tts`); `scripts/benchmark_pace_council.py` (3-level ablation `sortformer_baseline` / `pace_2pass_audio_only` / `pace_2pass_av_fusion` + tùy chọn `--run-asr`); kiểm thử E2E thực tế trên GPU thuê ngoài với `PACE-BE`/`PACE-FE` chờ triển khai | **Hoàn tất** *(chờ live GPU/E2E)* |
 
 ---
 
-## 3. Nhật ký Review Chặng 0–3
+## 3. Nhật ký Review Chặng 0–5
 
 ### Chặng 0 — Setup Fork, Môi trường Test & Tài liệu Theo dõi
 
@@ -466,4 +466,91 @@ RUN=cold pass2_latency_ms=3761.44 duration_s=7.1 silent=[] sig_ok=True
 RUN=warm pass2_latency_ms=3488.88 duration_s=7.1 silent=[] sig_ok=True
   [1.06..3.66] s1 alpha=1.0 conf=0.6902 words=8: Concorde returned to its place amidst the tents.
   [4.46..6.24] s2 alpha=1.0 conf=0.6835 words=8: I'm from the cutter lying off the coast.
+```
+
+---
+
+### Chặng 4 — Mở rộng `student_metrics` (Delivery/Fluency) & TTS Streaming Proxy
+
+#### Đã làm gì
+1. **Delivery/Fluency Metrics (`whisperlivekit/pace/schemas.py`, `fluency_metrics.py`, `turn_refiner.py`, `__init__.py`):**
+   - Bổ sung `PauseEvent`, `FillerEvent`, `VoicedHesitationEvent`, `TtsStreamRequest`, và mở rộng `StudentMetrics` (giữ nguyên toàn bộ trường Chặng 3 + `extra="allow"`): `student_name`, `share_ratio`, `wpm`, `articulation_wpm`, `pause_count`, `long_pause_count`, `total_pause_s`, `longest_pause_s`, `pauses`, `filler_count`, `fillers`, `voiced_hesitation_count`, `voiced_hesitations`, `energy_db_mean`, `energy_db_std`, `eye_contact_ratio`, `lip_engagement`.
+   - `fluency_metrics.py`: đo `response_latency_s`, khoảng khựng nội bộ cùng sinh viên (`>= 0.5s`, dài `>= 1.2s`, bỏ qua khoảng đổi lượt), từ đệm Việt–Anh chuẩn hóa NFC (đa từ trước đơn từ để không đếm trùng) + lặp từ liên tiếp, `voiced_hesitations` 2 loại (`untranscribed_vad` & `stretched_word`), `wpm` vs `articulation_wpm`, năng lượng RMS dBFS theo khung `50ms` (bỏ qua đoạn overlap & dưới `-65 dB`), và chỉ số camera `eye_contact_ratio` / `lip_engagement` (`None` khi tắt cam).
+   - Gắn trực tiếp vào `TurnRefiner.refine_turn()` (cả fast-path `< 400` mẫu).
+2. **TTS 24kHz PCM Streaming Proxy (`whisperlivekit/pace/tts_proxy.py`, `config.py`, `parse_args.py`, `basic_server.py`):**
+   - Bổ sung `--pace-tts-api-key`, `--pace-tts-model`, `--pace-tts-source-rate`, `--pace-tts-output-rate` (kèm validation đặt trước nhánh thoát sớm `cohere`/`funasr`).
+   - Triển khai `sanitize_text_for_speech()` (lọc markdown ảnh, fenced code block, URL, unwrap inline backtick), `PcmDownsampler` (căn biên `2 * factor` byte kể cả khi `factor == 1`, trung bình/clip Int16 `<i2`), và `POST /api/v1/tts/stream` xác thực `pace:tts`/`pace:session`, lỗi cấu hình/upstream → `503`, text rỗng sau lọc → `400`, stream `X-Audio-Format: pcm_s16le;rate=24000;channels=1` + `X-Accel-Buffering: no`.
+   - Đóng `app.state.pace_tts_http_client` gọn gàng trong `basic_server.py:lifespan()` `finally:`.
+3. **Kiểm thử tự động:** `tests/pace/test_fluency_metrics.py`, `tests/pace/test_tts_proxy.py`, mở rộng `tests/pace/test_config.py`.
+
+#### Danh sách commit
+- `741fc31` — `feat(pace): implement Chặng 4 delivery fluency metrics and wire into TurnRefiner`
+- `c3c4bb0` — `feat(pace): implement TTS 24kHz PCM streaming proxy (/api/v1/tts/stream)`
+
+#### Mục complete
+- [x] `fluency_metrics.py` + `schemas.py` + tích hợp `TurnRefiner` (đầy đủ pause/filler/voiced hesitation/WPM/energy/gaze/share_ratio).
+- [x] `tts_proxy.py` (`POST /api/v1/tts/stream`) + CLI flags + lifecycle cleanup + CORS `X-Audio-Format`.
+- [x] 86/86 tests trong `tests/pace/` và `ruff check` sạch sau Chặng 4.
+
+#### Mục fail / chưa làm
+- Chưa kết nối thật tới container `vieneu-tts` (đã test đầy đủ bằng `httpx.MockTransport` cho cả happy path 48k→24k và lỗi 400/401/503).
+
+---
+
+### Chặng 5 — Đóng gói Docker GPU & Bộ Benchmark Ablation 3 Cấp Độ
+
+#### Đã làm gì
+1. **Packaging & Docker GPU (`pyproject.toml`, `compose.pace.yml`, `.env.pace.example`):**
+   - Thêm optional extras `pace` (`httpx`, `onnxruntime`, `scipy`) và `pace-pyannote` (`pyannote.audio>=3.3,<4`) vào `pyproject.toml`.
+   - Tạo `compose.pace.yml` (1 máy GPU, 2 container `wlk-engine` + `vieneu-tts` cô lập dependency trên internal bridge network `pace-net`, volume `hf-cache`, healthcheck `/health`) và `.env.pace.example`.
+2. **3-Level Capstone Ablation Benchmark (`scripts/benchmark_pace_council.py`, `tests/pace/test_benchmark_script.py`):**
+   - So sánh 3 cấp độ: `sortformer_baseline` (ghi nhận trần cứng 4 người nói), `pace_2pass_audio_only`, và `pace_2pass_av_fusion` (bóc tách `Overall Acc`, `Short <1.5s`, `Similar Voices`, `Noise Reject`, `DER 10ms`, `Latency P50/P95`), kèm tùy chọn `--run-asr` đo WER & Domain Term Recall (có/không `context + question`).
+   - Hỗ trợ cả `--synthetic` (5 người nói có câu ngắn, cặp giọng gần nhau, overlap, external noise) lẫn `--manifest <json>` cho audio hội đồng thu thật.
+
+#### Danh sách commit
+- `2c7c94a` — `chore(pace): add pyproject pace extras and GPU docker-compose deployment`
+- `66fb2ea` — `feat(pace): add 3-level Capstone ablation benchmark harness`
+- *(Doc commit cuối: `docs(pace): record Chặng 4 and Chặng 5 implementation, commits, and benchmark results`)*
+
+#### Mục complete
+- [x] `pyproject.toml` extras `pace` / `pace-pyannote`, `compose.pace.yml` và `.env.pace.example` hợp lệ cú pháp.
+- [x] `scripts/benchmark_pace_council.py` chạy sạch cả chế độ `--embedder fake` (unit test) lẫn `--embedder wespeaker` (model ONNX thật).
+- [x] 87/87 tests trong `tests/pace/`, 159/159 tests hồi quy lõi (1 skipped), và `ruff` đều pass sạch.
+
+#### Mục fail / chưa làm (chờ GPU server thuê ngoài & dữ liệu thật)
+- Chưa dựng thực tế `docker compose -f compose.pace.yml up --build` (máy dev chưa có GPU CUDA active và chưa có image `vieneu-tts:v3-turbo` / `HF_TOKEN`).
+- Chưa chạy `scripts/benchmark_pace_council.py --manifest <real_audio.json> --run-asr` trên bản ghi hội đồng 5 sinh viên thật (tiếng Việt + thuật ngữ code) để lấy bảng số liệu cuối cùng đưa vào báo cáo Capstone.
+- Chưa kiểm thử E2E trực tiếp với `PACE-BE` (.NET 9) và `PACE-FE` (Next.js 14).
+
+#### Phát hiện & Cải tiến tiềm năng
+1. **Hành vi `WeSpeaker` trên audio tổng hợp (synthetic harmonic tones):**
+   - Với `FakeSpeakerEmbedder`, AV Fusion đạt `Noise Reject = 100%` và giảm DER rõ rệt so với Audio-only. Với WeSpeaker ONNX thật trên sóng hài tổng hợp, embedding của các sóng sine nằm khá gần nhau nên `Noise Reject` trên `--synthetic` là `0.0%` và `DER` cao hơn — điều này bình thường vì WeSpeaker được huấn luyện trên giọng người thật; số liệu `DER`/`Noise Reject` đưa vào báo cáo nên chạy qua `--manifest` với audio ghi âm thật.
+   - Dù vậy, ngay cả trên audio tổng hợp khó, AV Fusion vẫn kéo độ chính xác câu ngắn `< 1.5s` từ **`0.0%` → `100.0%`** và Overall từ **`85.7%` → `100.0%`**.
+2. **`--synthetic` cần bypass Silero VAD khi chạy `--embedder wespeaker`:**
+   - Silero VAD chỉ nhận `0.38s` trên sóng hài tổng hợp (`< 3.0s` enrollment QC); đã xử lý tự động trong `run_benchmark()` để chế độ `--synthetic` luôn chạy được mà không hạ ngưỡng QC thật.
+3. **NeMo Sortformer đã có trong `.venv` nhưng bị chặn do máy dev không có GPU (`skipped_no_gpu`):**
+   - Khi triển khai lên máy GPU thuê ngoài, `benchmark_pace_council.py` đã sẵn sàng nhận diện Sortformer để so sánh trực tiếp Level 0 vs Level 1 vs Level 2.
+
+#### Kết quả kiểm thử / đo đạc thực tế (Chặng 4 & Chặng 5)
+```text
+$ .venv/bin/ruff check whisperlivekit tests scripts/benchmark_pace_council.py
+All checks passed!
+
+$ .venv/bin/pytest -q tests/pace/
+87 passed, 1 warning in 19.45s
+
+$ .venv/bin/pytest -q tests/test_server.py tests/test_session_context.py tests/test_session_limits.py tests/test_backends.py tests/test_audio_formats.py tests/test_pause_segmentation.py tests/test_speaker_boundaries.py tests/test_streaming_lifecycle.py
+159 passed, 1 skipped, 1 warning in 10.57s
+```
+- **Real-model WeSpeaker ONNX 3-level ablation (`--synthetic --embedder wespeaker --repeats 2`):**
+```text
+## PACE Capstone 3-Level Ablation — `synthetic_5spk_council`
+
+- Speakers: **5** | Audio duration: **13.70s** | Embedder: `wespeaker`
+
+| Level | Status | Overall Acc | Short (<1.5s) | Similar Voices | Noise Reject | DER | Latency P50 (ms) | Latency P95 (ms) | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `sortformer_baseline` | skipped_no_gpu | — | — | — | — | — | — | — | Sortformer installed; hard 4-speaker cap vs 5 council speakers |
+| `pace_2pass_audio_only` | ok | 85.7% | 0.0% | 100.0% | 0.0% | 74.8% | 390.7 | 399.0 | 5-speaker capable |
+| `pace_2pass_av_fusion` | ok | 100.0% | 100.0% | 100.0% | 0.0% | 54.7% | 382.3 | 383.9 | 5-speaker capable |
 ```
