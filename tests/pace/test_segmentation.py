@@ -265,3 +265,40 @@ def test_silero_segmenter_sorts_unsorted_vad_regions_before_merging():
     assert segs[0].end == pytest.approx(1.0)
     assert segs[1].start == pytest.approx(2.0)
     assert segs[1].end == pytest.approx(3.0)
+
+
+def test_pyannote_multi_window_jittered_speaker_change_is_detected():
+    # 4 overlapping 10s windows (step=2.5s, 100 frames each -> 0.1s/frame) over 17.5s.
+    # True transition from spk0 -> spk1 is at ~8.0s, jittered ±1..2 frames across windows!
+    win_dur = 10.0
+    step = 2.5
+    starts = [0.0, 2.5, 5.0, 7.5]
+    jitter_times = [7.8, 8.0, 8.1, 7.9]  # each window disagrees on the exact frame
+    windows = []
+    for w_start, t_cut in zip(starts, jitter_times):
+        probs = np.zeros((100, 7), dtype=np.float32)
+        probs[:, 0] = 0.01
+        for f in range(100):
+            t = w_start + (f + 0.5) * 0.1
+            if t < t_cut:
+                probs[f, 1] = 0.94
+            else:
+                probs[f, 2] = 0.94
+        windows.append(probs)
+
+    stacked = np.stack(windows, axis=0)
+    segmenter = PyannoteSegmenter(
+        model_loader=lambda: (
+            lambda _: SimpleNamespace(
+                data=stacked,
+                sliding_window=SimpleNamespace(start=0.0, step=step, duration=win_dur),
+            )
+        ),
+        min_gap_s=0.15,
+        min_segment_s=0.25,
+    )
+    audio = _make_voice(17.5, f0_hz=140.0, formants=(500.0, 1500.0))
+    segs = segmenter.segment(audio)
+    assert len(segs) == 2
+    assert 7.5 <= segs[0].end <= 8.4
+    assert segs[1].start == pytest.approx(segs[0].end, abs=0.05)
