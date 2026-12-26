@@ -5,6 +5,12 @@ import warnings
 from dataclasses import dataclass, field, fields
 from typing import Optional
 
+from whisperlivekit.asr_capabilities import (
+    MLX_AUDIO_BACKEND,
+    MLX_AUDIO_BACKEND_ALIASES,
+    declared_capabilities,
+)
+
 logger = logging.getLogger(__name__)
 
 FUNASR_LANGUAGES = frozenset({"auto", "zh", "yue", "en", "ja", "ko"})
@@ -14,6 +20,58 @@ COHERE_MODELS = {
     "nano": "CohereLabs/cohere-transcribe-2.0-nano",
 }
 COHERE_FILES = ["*.json", "*.jinja", "model*.safetensors", "alignment_tokenizer/*"]
+
+
+def _resolve_mlx_audio_selection(backend, asr_model, legacy_models):
+    """Map a legacy mlx-audio backend name (and its model flag) onto the one backend.
+
+    ``backend`` becomes ``mlx-audio-asr`` and ``asr_model`` names the model, so
+    everything downstream reads one backend name and one model field.
+    ``legacy_models`` maps each alias's own config field to its value; an explicit
+    ``asr_model`` wins, and a disagreement is reported rather than silently
+    dropping one of them.
+    """
+    from whisperlivekit.asr_mlx_audio import DEFAULT_MLX_AUDIO_MODEL
+
+    if backend == MLX_AUDIO_BACKEND:
+        return backend, asr_model or DEFAULT_MLX_AUDIO_MODEL
+    if backend not in MLX_AUDIO_BACKEND_ALIASES:
+        return backend, asr_model
+    model_field = MLX_AUDIO_BACKEND_ALIASES[backend]
+    legacy_model = legacy_models.get(model_field)
+    if asr_model and legacy_model and asr_model != legacy_model:
+        raise ValueError(
+            f"asr_model {asr_model!r} and {model_field} {legacy_model!r} name "
+            f"different models; {backend} takes one."
+        )
+    resolved = asr_model or legacy_model
+    if not resolved:
+        raise ValueError(f"{backend} is an alias for {MLX_AUDIO_BACKEND}; pass asr_model.")
+    logger.debug("%s is an alias for %s, model %s", backend, MLX_AUDIO_BACKEND, resolved)
+    return MLX_AUDIO_BACKEND, resolved
+
+
+# The ASR backends ``TranscriptionEngine`` can select. SimulStreaming loads Whisper
+# for a name it does not know, so every CLI takes its choices from here and
+# ``WhisperLiveKitConfig`` rejects any other name.
+ASR_BACKENDS = (
+    "auto",
+    "mlx-whisper",
+    "faster-whisper",
+    "whisper",
+    "openai-api",
+    "funasr",
+    "cohere",
+    "voxtral",
+    "voxtral-mlx",
+    MLX_AUDIO_BACKEND,
+    *MLX_AUDIO_BACKEND_ALIASES,
+    "qwen3-vllm",
+    "qwen3-vllm-metal",
+    "qwen3-streaming",
+    "mlx-qwen3-asr",
+    "canary",
+)
 
 # The MT backends ``TranscriptionEngine`` routes to a path of their own: alignatt
 # over its sidecar, mlx-llm-mt and its hunyuan-mlx alias in process, nllb in
@@ -231,10 +289,16 @@ class WhisperLiveKitConfig:
     # Nemotron MLX ASR backend (FastConformer-RNNT transducer via mlx-audio)
     nemotron_mlx_asr_model: str = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
     nemotron_mlx_asr_att_context: list = field(default_factory=lambda: [56, 6])
+    # Cohere Transcribe 2 backend (encoder-decoder via mlx-audio; word timestamps)
+    cohere_mlx_model: str = "mlx-community/cohere-transcribe-2.0-nano-8bit"
     # tcp://HOST:PORT for the Wyoming speech-to-text listener; None disables it.
     wyoming_uri: Optional[str] = None
     # Share of max_concurrent_sessions one peer address may hold; 0 disables.
     max_sessions_per_client: int = 0
+    # The mlx-audio speech model id (HuggingFace repo or local path). One
+    # backend, ``mlx-audio-asr``, serves every family mlx-audio loads; the
+    # model's profile says how it streams (see ``asr_mlx_audio``).
+    asr_model: str = ""
 
     # PACE defense integration
     pace: bool = False
@@ -253,6 +317,18 @@ class WhisperLiveKitConfig:
     pace_tts_output_sample_rate: int = 24000
 
     def __post_init__(self):
+        self.backend = self.backend or "auto"
+        if self.backend not in ASR_BACKENDS:
+            raise ValueError(
+                f"backend {self.backend!r} is not one of: {', '.join(ASR_BACKENDS)}."
+            )
+        self.backend, self.asr_model = _resolve_mlx_audio_selection(
+            self.backend, self.asr_model,
+            {
+                field_name: getattr(self, field_name)
+                for field_name in MLX_AUDIO_BACKEND_ALIASES.values()
+            },
+        )
         if self.translation_backend not in TRANSLATION_BACKENDS:
             accepted = ", ".join(TRANSLATION_BACKENDS)
             raise ValueError(
@@ -338,6 +414,12 @@ class WhisperLiveKitConfig:
                     "canary_lid_min_conf must be between 0 and 1."
                 )
 
+        if declared_capabilities(self.backend, self.asr_model).requires_local_agreement:
+            # The declaration settles the policy, so this is not a correction the
+            # operator needs warning about: a window commit is committed by
+            # LocalAgreement and by nothing else.
+            self.backend_policy = "localagreement"
+
         if self.pace_segmentation_backend not in PACE_SEGMENTATION_BACKENDS:
             accepted = ", ".join(PACE_SEGMENTATION_BACKENDS)
             raise ValueError(
@@ -377,7 +459,6 @@ class WhisperLiveKitConfig:
             self.backend_policy = "localagreement"
         elif self.backend_policy != "localagreement":
             raise ValueError(f"{label} requires the LocalAgreement backend policy.")
-
         if self.direct_english_translation:
             raise ValueError(f"{label} does not support direct English translation.")
         if self.buffer_trimming == "sentence" and self.lan == "auto":

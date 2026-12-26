@@ -173,6 +173,19 @@ def test_wer_preserves_edit_breakdown(reference, hypothesis, edits):
     assert result["wer"] == pytest.approx(sum(edits) / len(reference.split()))
 
 
+@pytest.mark.parametrize("reference, hypothesis", [
+    ("I’m here", "I'm here"),
+    ("L'été arrive", "L’été arrive"),
+    ("‘Bonjour’ Paul", "Bonjour Paul"),
+])
+def test_wer_keeps_contractions_together_without_changing_quoted_words(reference, hypothesis):
+    from whisperlivekit.metrics import compute_wer
+
+    result = compute_wer(reference, hypothesis)
+    assert result["wer"] == 0
+    assert result["ref_words"] == result["hyp_words"] == 2
+
+
 def test_chrf_matches_sacrebleu_on_pinned_inputs():
     """chrF is sacrebleu's CHRF(char_order=6, word_order=0, beta=2), value for value.
 
@@ -519,6 +532,35 @@ async def test_a_revised_line_takes_the_time_its_final_text_appeared(tmp_path, m
     # The line first showed a translation at 1.0 s and took its final text at 4.0 s.
     assert result.first_translation_time_s == pytest.approx(1.0)
     assert result.final_translation_time_s == pytest.approx(4.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_a_withdrawn_translation_has_no_final_time_until_it_returns(tmp_path, monkeypatch, restore):
+    hello = {"start": "0:00:00.00", "text": "Hello"}
+    translated = {**hello, "translation": "你好"}
+    schedule = [
+        (1.0, [hello], "你"),
+        (2.0, [translated], ""),
+        (3.0, [hello], ""),
+    ]
+    if restore:
+        schedule.append((4.0, [translated], ""))
+    sample, runner, compute_wer = _cascade_run(monkeypatch, tmp_path, schedule=schedule)
+    config = dict(transcription=False, pcm_input=True, target_language="zh",
+                  translation_backend="nllb", nllb_backend="transformers", nllb_size="600M")
+    result = await runner._run_sample(sample, config, compute_wer)
+    assert result.status == "ok"
+    assert result.first_translation_time_s == pytest.approx(1.0)
+    if restore:
+        assert result.translation == "你好"
+        assert result.final_translation_time_s == pytest.approx(4.0)
+        assert result.provisional_lead_s == pytest.approx(3.0)
+    else:
+        assert result.translation == ""
+        assert result.chrf == 0
+        assert result.final_translation_time_s is None
+        assert result.provisional_lead_s is None
 
 
 @pytest.mark.asyncio
