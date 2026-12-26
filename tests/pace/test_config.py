@@ -11,7 +11,7 @@ from whisperlivekit.parse_args import parse_args
 def test_pace_fields_appended_at_end_with_expected_defaults():
     field_names = [f.name for f in fields(WhisperLiveKitConfig)]
     expected_tail = [
-        "max_sessions_per_client",
+        "asr_model",
         "pace",
         "pace_dev_no_auth",
         "pace_shared_secret",
