@@ -40,6 +40,7 @@ dependencies = [
 test = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
+    "httpx",
     "datasets>=2.14",
     "librosa",
     "deepgram-sdk==7.24.0",
@@ -50,6 +51,8 @@ test = [
 ]
 translation = ["nllw"]
 sentence_tokenizer = ["mosestokenizer", "wtpsplit"]
+pace = ["httpx>=0.27", "onnxruntime>=1.18", "scipy>=1.11"]
+pace-pyannote = ["pyannote.audio>=3.3,<4"]
 funasr = ["funasr~=1.4.1"]
 cohere = ["transformers[audio]>=5.27,<6"]
 mlx-whisper = [
@@ -350,6 +353,7 @@ packages = [
     "whisperlivekit.voxtral_mlx",
     "whisperlivekit.silero_vad_models",
     "whisperlivekit.benchmark",
+    "whisperlivekit.pace",
 ]
 
 [tool.setuptools.package-data]
@@ -357,3 +361,4 @@ whisperlivekit = ["web/*.html", "web/*.css", "web/*.js", "web/src/*.svg", "calib
 "whisperlivekit.whisper.assets" = ["*.tiktoken", "*.npz"]
 "whisperlivekit.whisper.normalizers" = ["*.json"]
 "whisperlivekit.silero_vad_models" = ["*.jit", "*.onnx"]
+"whisperlivekit.pace" = ["*.html"]

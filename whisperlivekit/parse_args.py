@@ -1,7 +1,7 @@
 
 from argparse import ArgumentParser, BooleanOptionalAction
 
-from whisperlivekit.config import ASR_BACKENDS, TRANSLATION_BACKENDS
+from whisperlivekit.config import ASR_BACKENDS, PACE_SEGMENTATION_BACKENDS, TRANSLATION_BACKENDS
 
 
 def build_parser():
@@ -1055,6 +1055,96 @@ def build_parser():
         default="",
         help="Free-text domain context (talk title, glossary) injected into "
         "the MT prompt for every session.",
+    )
+
+    pace_group = parser.add_argument_group("PACE defense integration")
+    pace_group.add_argument(
+        "--pace",
+        action="store_true",
+        default=False,
+        dest="pace",
+        help="Enable PACE defense integration routes (/api/v1/pace/*).",
+    )
+    pace_group.add_argument(
+        "--pace-dev-no-auth",
+        action="store_true",
+        default=False,
+        dest="pace_dev_no_auth",
+        help="Bypass gpuToken and turn_final HMAC verification for local development only.",
+    )
+    pace_group.add_argument(
+        "--pace-shared-secret",
+        type=str,
+        default=None,
+        dest="pace_shared_secret",
+        help=(
+            "Shared HMAC-SHA256 secret for PACE gpuToken verification and turn_final "
+            "signing. Falls back to the PACE_GPU_SHARED_SECRET environment variable."
+        ),
+    )
+    pace_group.add_argument(
+        "--pace-embedding-model",
+        type=str,
+        default="onnx-community/wespeaker-voxceleb-resnet34-LM",
+        dest="pace_embedding_model",
+        help="HuggingFace repo id or local .onnx path for the PACE WeSpeaker speaker embedder.",
+    )
+    pace_group.add_argument(
+        "--pace-segmentation-backend",
+        type=str,
+        default="auto",
+        choices=list(PACE_SEGMENTATION_BACKENDS),
+        dest="pace_segmentation_backend",
+        help="Pass 2 turn segmentation backend: 'auto', 'pyannote', or 'silero'.",
+    )
+    pace_group.add_argument(
+        "--pace-tts-url",
+        type=str,
+        default=None,
+        dest="pace_tts_url",
+        help="Optional TTS sidecar base URL for PACE integration.",
+    )
+    pace_group.add_argument(
+        "--pace-session-ttl",
+        type=int,
+        default=3600,
+        dest="pace_session_ttl_seconds",
+        help="In-memory TTL in seconds for PACE defense sessions (default: 3600).",
+    )
+    pace_group.add_argument(
+        "--pace-asr-model-size",
+        type=str,
+        default=None,
+        dest="pace_asr_model_size",
+        help="Optional faster-whisper model size/path override for PACE Pass 2 refinement.",
+    )
+    pace_group.add_argument(
+        "--pace-tts-api-key",
+        type=str,
+        default=None,
+        dest="pace_tts_api_key",
+        help="Optional API key for the upstream TTS server (defaults to PACE_TTS_API_KEY env var).",
+    )
+    pace_group.add_argument(
+        "--pace-tts-model",
+        type=str,
+        default="vieneu-v3-turbo",
+        dest="pace_tts_model",
+        help="Default TTS model name forwarded to /v1/audio/speech (default: vieneu-v3-turbo).",
+    )
+    pace_group.add_argument(
+        "--pace-tts-source-rate",
+        type=int,
+        default=48000,
+        dest="pace_tts_source_sample_rate",
+        help="Upstream TTS PCM sample rate in Hz (default: 48000).",
+    )
+    pace_group.add_argument(
+        "--pace-tts-output-rate",
+        type=int,
+        default=24000,
+        dest="pace_tts_output_sample_rate",
+        help="Output streamed PCM sample rate in Hz (default: 24000).",
     )
 
     return parser
