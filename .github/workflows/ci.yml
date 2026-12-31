@@ -35,7 +35,7 @@ jobs:
 
       - name: Verify uv lockfile
         run: |
-          pip install "uv==0.10.*"
+          pip install "uv==0.13.*"
           uv lock --check
 
   package:
