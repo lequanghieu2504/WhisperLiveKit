@@ -58,6 +58,16 @@ class SimilarPair(BaseModel):
     similarity: float
 
 
+class Phase0BleedWarning(BaseModel):
+    """Phase 0 Active Bleed warning when enrollment speech leaks strongly into a peer mic."""
+
+    speaking_student: str
+    affected_mic_student: str
+    bleed_snr_db: float
+    alert_type: str = "WARNING_PROXIMITY_PHASE0"
+    message: str
+
+
 class EnrollResponse(BaseModel):
     """Response payload for ``POST /api/v1/pace/sessions/{id}/enroll``."""
 
@@ -72,6 +82,7 @@ class EnrollResponse(BaseModel):
     clipping_ratio: float = 0.0
     quality_warnings: list[str] = Field(default_factory=list)
     similar_pairs: list[SimilarPair] = Field(default_factory=list)
+    bleed_warnings: list[Phase0BleedWarning] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -84,9 +95,19 @@ class StartTurnMessage(BaseModel):
 
     type: Literal["start_turn"] = "start_turn"
     turn_id: Optional[str] = None
+    student_id: Optional[str] = None
     question: str = ""
     extra_context: str = ""
     language: Optional[str] = None
+
+
+class MicLevelMessage(BaseModel):
+    """Optional lightweight client JSON frame reporting live mic RMS/noise floor."""
+
+    type: Literal["mic_level"] = "mic_level"
+    student_id: Optional[str] = None
+    rms_dbfs: float
+    noise_floor_dbfs: Optional[float] = None
 
 
 class FaceTelemetry(BaseModel):
@@ -237,6 +258,36 @@ class ExternalNoiseSegment(BaseModel):
     reason: str = "external_noise"
 
 
+class MicIntegrityAlert(BaseModel):
+    """Debounced mic integrity alert produced by mic_integrity.onnx during exam monitoring."""
+
+    student_id: str
+    student_name: Optional[str] = None
+    alert_type: str
+    label: str
+    confidence: float
+    message: str
+    timestamp: float = 0.0
+    turn_id: Optional[str] = None
+    probabilities: dict[str, float] = Field(default_factory=dict)
+
+
+class MicIntegrityAlertMessage(BaseModel):
+    """Realtime WebSocket event pushed when MicIntegrityGuard triggers a debounced alert."""
+
+    type: Literal["mic_integrity_alert"] = "mic_integrity_alert"
+    session_id: str = ""
+    turn_id: Optional[str] = None
+    student_id: str
+    student_name: Optional[str] = None
+    alert_type: str
+    label: str
+    confidence: float
+    message: str
+    timestamp: float = 0.0
+    probabilities: dict[str, float] = Field(default_factory=dict)
+
+
 class TurnFinalPayload(BaseModel):
     """Canonical ``payload`` object inside ``turn_final`` signed with HMAC-SHA256."""
 
@@ -249,6 +300,7 @@ class TurnFinalPayload(BaseModel):
     silent_students: list[str] = Field(default_factory=list)
     overlap_duration_s: float = 0.0
     external_noise_segments: list[ExternalNoiseSegment] = Field(default_factory=list)
+    mic_integrity_alerts: list[MicIntegrityAlert] = Field(default_factory=list)
     pass2_latency_ms: float = 0.0
 
 

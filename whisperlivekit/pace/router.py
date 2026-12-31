@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -18,11 +19,22 @@ from whisperlivekit.api_auth import websocket_token
 from whisperlivekit.config import WhisperLiveKitConfig
 from whisperlivekit.pace.auth import AuthError, TokenClaims, verify_gpu_token
 from whisperlivekit.pace.live_turn import TurnPhase, TurnState
+from whisperlivekit.pace.mic_integrity_guard import (
+    MicGuardDecision,
+    MicIntegrityGuard,
+    StudentMicMonitor,
+    build_mic_window_features,
+    compute_rms_db,
+)
 from whisperlivekit.pace.schemas import (
     CancelTurnMessage,
     CreateSessionRequest,
     EndTurnMessage,
     EnrollResponse,
+    MicIntegrityAlert,
+    MicIntegrityAlertMessage,
+    MicLevelMessage,
+    Phase0BleedWarning,
     SessionResponse,
     SimilarPair,
     StartTurnMessage,
@@ -108,6 +120,7 @@ async def pace_runtime_status(request: Request) -> dict[str, Any]:
     emb_providers = list(getattr(embedder, "active_providers", []) or []) if embedder is not None else []
     emb_ema_raw = getattr(embedder, "ema_embed_ms", None) if embedder is not None else None
     emb_ema_ms = round(float(emb_ema_raw), 2) if isinstance(emb_ema_raw, (int, float)) else None
+    mic_guard = getattr(state, "pace_mic_guard", None) if state is not None else None
     return {
         "status": "ok",
         "asr_model": getattr(cfg, "model_size", None),
@@ -117,6 +130,13 @@ async def pace_runtime_status(request: Request) -> dict[str, Any]:
         "embedding_model": getattr(cfg, "pace_embedding_model", None),
         "embedder_providers": emb_providers,
         "embedder_ema_ms": emb_ema_ms,
+        "mic_integrity_loaded": bool(getattr(mic_guard, "is_loaded", False)),
+        "mic_integrity_model": (
+            getattr(getattr(mic_guard, "onnx_path", None), "name", "mic_integrity.onnx")
+            if mic_guard is not None
+            else "mic_integrity.onnx"
+        ),
+        "mic_integrity_embedding_repo": getattr(mic_guard, "speaker_embedding_repo", None),
         "active_sessions": store.count() if isinstance(store, SessionStore) else 0,
     }
 
@@ -226,6 +246,45 @@ def _get_turn_refiner(
     if state is not None:
         state.pace_turn_refiner = refiner
     return refiner
+
+
+def _get_mic_guard(
+    connection: Request | WebSocket,
+    cfg: Optional[WhisperLiveKitConfig] = None,
+) -> MicIntegrityGuard:
+    state = getattr(getattr(connection, "app", None), "state", None)
+    guard = getattr(state, "pace_mic_guard", None) if state is not None else None
+    if guard is not None:
+        return guard
+    try:
+        guard = MicIntegrityGuard()
+    except Exception as exc:
+        logger.warning("PACE MicIntegrityGuard lazy fallback: %s", exc)
+        guard = MicIntegrityGuard(lazy=True)
+    if state is not None:
+        state.pace_mic_guard = guard
+    return guard
+
+
+def _parse_optional_peer_rms_json(raw_val: Any) -> Optional[dict[str, float]]:
+    if not raw_val or not isinstance(raw_val, str):
+        return None
+    stripped = raw_val.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid peer_mic_rms_db JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="peer_mic_rms_db must be a JSON object mapping student_id -> dBFS.")
+    out: dict[str, float] = {}
+    for k, v in parsed.items():
+        try:
+            out[str(k)] = float(v)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid dBFS value for peer {k!r} in peer_mic_rms_db.") from exc
+    return out
 
 
 def _extract_bearer_token(request: Request) -> Optional[str]:
@@ -413,6 +472,7 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
 
     content_type = request.headers.get("content-type") or ""
     mime = content_type.split(";", 1)[0].strip().lower()
+    explicit_peer_rms: Optional[dict[str, float]] = None
 
     if mime.startswith("multipart/form-data"):
         form = await request.form()
@@ -423,6 +483,9 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
 
         raw_append = form.get("append") or request.query_params.get("append") or ""
         append_mode = str(raw_append).strip().lower() in ("true", "1", "yes")
+        explicit_peer_rms = _parse_optional_peer_rms_json(
+            form.get("peer_mic_rms_db") or request.query_params.get("peer_mic_rms_db")
+        )
 
         try:
             store.get_student(session_id, student_id, touch=True)
@@ -449,6 +512,9 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
 
         raw_append = request.query_params.get("append") or ""
         append_mode = str(raw_append).strip().lower() in ("true", "1", "yes")
+        explicit_peer_rms = _parse_optional_peer_rms_json(
+            request.query_params.get("peer_mic_rms_db")
+        )
 
         try:
             store.get_student(session_id, student_id, touch=True)
@@ -492,6 +558,8 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
                 result.embeddings_count,
                 result.speech_duration_s,
                 exemplars=result.exemplars,
+                noise_floor_dbfs=result.noise_floor_dbfs,
+                raw_rms_dbfs=result.raw_rms_dbfs,
             )
             combined_centroid = updated_profile.centroid
             total_speech_s = updated_profile.speech_duration_s
@@ -517,12 +585,61 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
                 result.embeddings_count,
                 result.speech_duration_s,
                 exemplars=result.exemplars,
+                noise_floor_dbfs=result.noise_floor_dbfs,
+                raw_rms_dbfs=result.raw_rms_dbfs,
             )
             total_speech_s = result.speech_duration_s
             total_embeddings = result.embeddings_count
             updated_similar_pairs = result.similar_pairs
+        session = store.get_session(session_id, touch=False)
     except (SessionNotFoundError, StudentNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    mic_guard = _get_mic_guard(request, cfg)
+    mic_guard.reset_student(f"{session_id}:{student_id}")
+
+    rms_map, nf_map = session.snapshot_phase0_mic_levels(
+        student_id,
+        result.raw_rms_dbfs,
+        explicit_peer_rms=explicit_peer_rms,
+    )
+    raw_bleed_warnings = MicIntegrityGuard.check_phase0_active_bleed(
+        speaking_student_id=student_id,
+        mic_rms_db_by_student=rms_map,
+        noise_floor_db_by_student=nf_map,
+    )
+    bleed_warnings = [
+        Phase0BleedWarning(
+            speaking_student=str(w["speaking_student"]),
+            affected_mic_student=str(w["affected_mic_student"]),
+            bleed_snr_db=float(w["bleed_snr_db"]),
+            alert_type=str(w["alert_type"]),
+            message=str(w["message"]),
+        )
+        for w in raw_bleed_warnings
+    ]
+    if bleed_warnings:
+        student_names = session.student_names()
+        listeners = session.snapshot_ws_listeners()
+        now_wall = round(time.time(), 3)
+        for bw in bleed_warnings:
+            alert_event = MicIntegrityAlertMessage(
+                session_id=session_id,
+                turn_id=None,
+                student_id=bw.affected_mic_student,
+                student_name=student_names.get(bw.affected_mic_student),
+                alert_type=bw.alert_type,
+                label="PEER_BLEED",
+                confidence=1.0,
+                message=bw.message,
+                timestamp=now_wall,
+                probabilities={},
+            ).model_dump(mode="json")
+            for send_cb in listeners:
+                try:
+                    await send_cb(alert_event)
+                except Exception:
+                    pass
 
     return EnrollResponse(
         session_id=session_id,
@@ -543,6 +660,7 @@ async def enroll_session_student(session_id: str, request: Request) -> EnrollRes
             )
             for other_id, sim in updated_similar_pairs
         ],
+        bleed_warnings=bleed_warnings,
     )
 
 
@@ -584,9 +702,26 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
         )
         return
 
+    raw_query_student = (websocket.query_params.get("student_id") or "").strip()
+    bound_student_id: Optional[str] = raw_query_student or None
+    if bound_student_id is not None:
+        try:
+            store.get_student(session_id, bound_student_id, touch=False)
+        except StudentNotFoundError as exc:
+            await deny_upgrade(
+                websocket,
+                status_code=404,
+                reason=str(exc),
+                close_code=4404,
+            )
+            return
+
     embedder = _get_embedder(websocket, cfg)
     transcription_engine = _get_transcription_engine(websocket)
     refiner = _get_turn_refiner(websocket, cfg)
+    mic_guard = _get_mic_guard(websocket, cfg)
+    mic_monitor = StudentMicMonitor()
+    listener_id = uuid.uuid4().hex
 
     await websocket.accept()
     active_turn: Optional[TurnState] = None
@@ -599,6 +734,90 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
     async def _send_json_locked(data: dict[str, Any]) -> None:
         async with ws_send_lock:
             await websocket.send_json(data)
+
+    session.register_ws_listener(listener_id, _send_json_locked)
+
+    def _evaluate_mic_window_sync(
+        win_16k: Any,
+        owner_id: str,
+        curr_session: DefenseSession,
+    ) -> Optional[MicGuardDecision]:
+        rms_val = compute_rms_db(win_16k)
+        nf_val = curr_session.record_mic_level(owner_id, rms_val)
+        if embedder is None or mic_guard is None or not mic_guard.is_loaded:
+            return None
+        centroids = curr_session.enrolled_centroids()
+        if owner_id not in centroids:
+            return None
+        peers = curr_session.snapshot_peer_mic_levels(owner_id)
+        feats = build_mic_window_features(
+            win_16k,
+            owner_student_id=owner_id,
+            embedder=embedder,
+            enrolled_centroids=centroids,
+            self_noise_floor_db=nf_val,
+            peer_mic_levels=peers,
+            self_rms_db=rms_val,
+        )
+        if feats is None:
+            return None
+        return mic_guard.predict(feats, student_id=f"{session_id}:{owner_id}")
+
+    async def _process_mic_integrity_bytes(
+        pcm_bytes: bytes,
+        owner_id: str,
+        curr_turn: Optional[TurnState],
+    ) -> None:
+        windows = mic_monitor.push_pcm_s16le(pcm_bytes)
+        if not windows:
+            return
+        student_names = session.student_names()
+        for win in windows:
+            try:
+                decision = await asyncio.to_thread(
+                    _evaluate_mic_window_sync,
+                    win,
+                    owner_id,
+                    session,
+                )
+            except Exception as exc:
+                logger.warning("PACE MicIntegrityGuard evaluation failed: %s", exc)
+                continue
+            if decision is None or decision.debounced_alert_type == "NONE":
+                continue
+            turn_active = curr_turn is not None and curr_turn.phase == TurnPhase.ACTIVE
+            ts_val = (
+                round(float(curr_turn.duration_s), 4)
+                if turn_active and curr_turn is not None
+                else round(time.time(), 3)
+            )
+            tid_val = curr_turn.turn_id if (turn_active and curr_turn is not None) else None
+            alert_obj = MicIntegrityAlert(
+                student_id=owner_id,
+                student_name=student_names.get(owner_id, owner_id),
+                alert_type=decision.debounced_alert_type,
+                label=decision.label,
+                confidence=decision.confidence,
+                message=decision.message,
+                timestamp=ts_val,
+                turn_id=tid_val,
+                probabilities=decision.probabilities,
+            )
+            if turn_active and curr_turn is not None:
+                curr_turn.record_mic_integrity_alert(alert_obj)
+            alert_ws = MicIntegrityAlertMessage(
+                session_id=session_id,
+                turn_id=tid_val,
+                student_id=alert_obj.student_id,
+                student_name=alert_obj.student_name,
+                alert_type=alert_obj.alert_type,
+                label=alert_obj.label,
+                confidence=alert_obj.confidence,
+                message=alert_obj.message,
+                timestamp=alert_obj.timestamp,
+                probabilities=alert_obj.probabilities,
+            )
+            await _send_json_locked(alert_ws.model_dump(mode="json"))
 
     async def _heartbeat_loop() -> None:
         while True:
@@ -631,6 +850,9 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
             raw_bytes = message.get("bytes")
             if raw_bytes is not None:
                 if active_turn is None or active_turn.phase != TurnPhase.ACTIVE:
+                    if bound_student_id is not None:
+                        await _process_mic_integrity_bytes(raw_bytes, bound_student_id, None)
+                        continue
                     await _send_json_locked({
                         "type": "error",
                         "code": "no_active_turn",
@@ -649,6 +871,9 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     continue
                 if live_msg is not None:
                     await _send_json_locked(live_msg.model_dump(mode="json"))
+                effective_owner = active_turn.owner_student_id or bound_student_id
+                if effective_owner is not None:
+                    await _process_mic_integrity_bytes(raw_bytes, effective_owner, active_turn)
                 if not long_turn_warned and active_turn.duration_s >= TURN_WARN_DURATION_S:
                     long_turn_warned = True
                     await _send_json_locked({
@@ -677,6 +902,29 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
             if msg_type == "ping":
                 await _send_json_locked({"type": "pong", "ts": round(time.time(), 3)})
                 continue
+            if msg_type == "mic_level":
+                try:
+                    lvl_msg = MicLevelMessage.model_validate(payload)
+                except ValidationError as exc:
+                    await _send_ws_error(websocket, "validation_error", str(exc))
+                    continue
+                target_sid = (lvl_msg.student_id or "").strip() or bound_student_id
+                if not target_sid:
+                    await _send_ws_error(
+                        websocket,
+                        "missing_student_id",
+                        "mic_level requires student_id in query params or message payload.",
+                    )
+                    continue
+                try:
+                    session.record_mic_level(
+                        target_sid,
+                        lvl_msg.rms_dbfs,
+                        noise_floor_dbfs=lvl_msg.noise_floor_dbfs,
+                    )
+                except StudentNotFoundError as exc:
+                    await _send_ws_error(websocket, "student_not_found", str(exc))
+                continue
             if msg_type == "start_turn":
                 try:
                     start_msg = StartTurnMessage.model_validate(payload)
@@ -696,6 +944,20 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     await _send_ws_error(websocket, "session_expired", str(exc))
                     await websocket.close(code=4404, reason=str(exc))
                     return
+
+                turn_owner_id = (
+                    start_msg.student_id.strip()
+                    if isinstance(start_msg.student_id, str) and start_msg.student_id.strip()
+                    else bound_student_id
+                )
+                if turn_owner_id is not None:
+                    try:
+                        store.get_student(session_id, turn_owner_id, touch=False)
+                    except StudentNotFoundError as exc:
+                        await _send_ws_error(websocket, "student_not_found", str(exc))
+                        continue
+                    if turn_owner_id != bound_student_id:
+                        mic_monitor.reset()
 
                 start_lang = (
                     start_msg.language.strip()
@@ -721,6 +983,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
                     active_turn = TurnState(
                         session_id=session_id,
                         turn_id=start_msg.turn_id,
+                        owner_student_id=turn_owner_id,
                         question=start_msg.question,
                         extra_context=start_msg.extra_context,
                         language=effective_lang,
@@ -871,6 +1134,7 @@ async def pace_turn_websocket(websocket: WebSocket, session_id: str) -> None:
     except WebSocketDisconnect:
         logger.info("PACE WebSocket disconnected (session_id=%s)", session_id)
     finally:
+        session.unregister_ws_listener(listener_id)
         heartbeat_task.cancel()
         try:
             await heartbeat_task

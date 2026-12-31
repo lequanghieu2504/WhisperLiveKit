@@ -19,6 +19,7 @@ from whisperlivekit.core import online_factory
 from whisperlivekit.pace.auth import sign_turn_final
 from whisperlivekit.pace.schemas import (
     LiveUpdateMessage,
+    MicIntegrityAlert,
     StudentMetrics,
     TurnFinalMessage,
     TurnFinalPayload,
@@ -337,6 +338,7 @@ class TurnState:
         session_id: str,
         *,
         turn_id: Optional[str] = None,
+        owner_student_id: Optional[str] = None,
         question: str = "",
         extra_context: str = "",
         language: Optional[str] = None,
@@ -352,6 +354,11 @@ class TurnState:
     ) -> None:
         self.session_id = session_id
         self.turn_id = (turn_id or "").strip() or uuid.uuid4().hex
+        self.owner_student_id = (
+            owner_student_id.strip()
+            if isinstance(owner_student_id, str) and owner_student_id.strip()
+            else None
+        )
         self.question = _sanitize_text(question)
         self.extra_context = _sanitize_text(extra_context)
         self.language = language.strip() if isinstance(language, str) and language.strip() else None
@@ -415,6 +422,18 @@ class TurnState:
         self.last_speaker_name: Optional[str] = None
         self.last_confidence: float = 0.0
         self._last_emitted_state: Optional[tuple[str, str, Optional[str], float]] = None
+        self._alerts_lock = threading.Lock()
+        self.mic_integrity_alerts: list[MicIntegrityAlert] = []
+
+    def record_mic_integrity_alert(self, alert: MicIntegrityAlert) -> None:
+        """Thread-safely record a debounced mic integrity alert for inclusion in ``turn_final``."""
+        with self._alerts_lock:
+            self.mic_integrity_alerts.append(alert)
+
+    def snapshot_mic_integrity_alerts(self) -> list[MicIntegrityAlert]:
+        """Return a thread-safe snapshot of recorded mic integrity alerts for this turn."""
+        with self._alerts_lock:
+            return list(self.mic_integrity_alerts)
 
     @property
     def duration_s(self) -> float:
@@ -935,6 +954,7 @@ class TurnState:
             silent_students=silent_students,
             overlap_duration_s=0.0,
             external_noise_segments=[],
+            mic_integrity_alerts=self.snapshot_mic_integrity_alerts(),
             pass2_latency_ms=0.0,
         )
         signature = sign_turn_final(payload, secret=secret, dev_no_auth=dev_no_auth)
@@ -950,6 +970,8 @@ class TurnState:
         self._pending_odd_byte = b""
         with self._telemetry_lock:
             self.visual_telemetry.clear()
+        with self._alerts_lock:
+            self.mic_integrity_alerts.clear()
         self.committed_tokens.clear()
         self.unstable_text = ""
         self.asr_processor = None

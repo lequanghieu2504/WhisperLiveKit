@@ -23,6 +23,15 @@ from whisperlivekit.pace.live_turn import (
     TurnState,
     build_turn_prompt,
 )
+from whisperlivekit.pace.mic_integrity_guard import (
+    MicGuardDecision,
+    MicIntegrityGuard,
+    MicWindowFeatures,
+    StudentMicMonitor,
+    build_mic_window_features,
+    compute_rms_db,
+    compute_speech_activity_and_zcr,
+)
 from whisperlivekit.pace.router import pace_router
 from whisperlivekit.pace.segmentation import (
     AudioSegment,
@@ -74,6 +83,9 @@ __all__ = [
     "FakeSpeakerEmbedder",
     "FusedSegment",
     "FusionResult",
+    "MicGuardDecision",
+    "MicIntegrityGuard",
+    "MicWindowFeatures",
     "PcmDownsampler",
     "PyannoteSegmenter",
     "SessionAlreadyExistsError",
@@ -81,6 +93,7 @@ __all__ = [
     "SessionStore",
     "SileroChangePointSegmenter",
     "SpeakerEmbedder",
+    "StudentMicMonitor",
     "StudentNotFoundError",
     "StudentProfile",
     "TokenClaims",
@@ -89,9 +102,12 @@ __all__ = [
     "TurnSegmenter",
     "TurnState",
     "WeSpeakerOnnxEmbedder",
+    "build_mic_window_features",
     "build_turn_prompt",
     "canonical_json",
     "compute_response_latency_s",
+    "compute_rms_db",
+    "compute_speech_activity_and_zcr",
     "compute_turn_metrics",
     "cosine_similarity",
     "create_segmenter",

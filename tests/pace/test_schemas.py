@@ -11,6 +11,10 @@ from whisperlivekit.pace.schemas import (
     ExternalNoiseSegment,
     FaceTelemetry,
     LiveUpdateMessage,
+    MicIntegrityAlert,
+    MicIntegrityAlertMessage,
+    MicLevelMessage,
+    Phase0BleedWarning,
     SessionResponse,
     SimilarPair,
     StartTurnMessage,
@@ -82,6 +86,7 @@ def test_turn_final_exact_contract_and_student_metrics_extensibility():
         "silent_students",
         "overlap_duration_s",
         "external_noise_segments",
+        "mic_integrity_alerts",
         "pass2_latency_ms",
     }
     utt = payload["utterances"][0]
@@ -150,6 +155,40 @@ def test_rest_and_ws_models_roundtrip_and_validation():
     assert EndTurnMessage().type == "end_turn"
     assert CancelTurnMessage().type == "cancel_turn"
     assert LiveUpdateMessage(turn_id="t1", text="Xin chao").type == "live_update"
+
+    bleed_warn = Phase0BleedWarning(
+        speaking_student="sv1",
+        affected_mic_student="sv2",
+        bleed_snr_db=14.5,
+        message="Ngồi quá gần",
+    )
+    assert bleed_warn.alert_type == "WARNING_PROXIMITY_PHASE0"
+
+    mic_lvl = MicLevelMessage(student_id="sv1", rms_dbfs=-22.0, noise_floor_dbfs=-45.0)
+    assert mic_lvl.type == "mic_level"
+
+    alert = MicIntegrityAlert(
+        student_id="sv1",
+        student_name="An",
+        alert_type="ALERT_UNKNOWN_SPEAKER",
+        label="UNKNOWN_VOICE",
+        confidence=0.91,
+        message="Phát hiện giọng lạ",
+        timestamp=1.5,
+        turn_id="t1",
+    )
+    alert_ws = MicIntegrityAlertMessage(
+        session_id="s1",
+        turn_id="t1",
+        student_id=alert.student_id,
+        student_name=alert.student_name,
+        alert_type=alert.alert_type,
+        label=alert.label,
+        confidence=alert.confidence,
+        message=alert.message,
+        timestamp=alert.timestamp,
+    )
+    assert alert_ws.type == "mic_integrity_alert"
 
     with pytest.raises(ValidationError):
         VisualTelemetryMessage(type="visual_telemetry", t_ms=-1, faces=[])

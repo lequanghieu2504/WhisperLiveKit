@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -30,9 +31,14 @@ class StudentNotFoundError(KeyError):
     """Raised when a student_id is not registered in the target defense session."""
 
 
+DEFAULT_STUDENT_NOISE_FLOOR_DBFS = -45.0
+PEER_MIC_SYNC_STALE_SECONDS = 3.0
+PHASE0_BLEED_LOOKBACK_SECONDS = 10.0
+
+
 @dataclass
 class StudentProfile:
-    """In-memory student state and enrolled voiceprint centroid."""
+    """In-memory student state, enrolled voiceprint centroid, and live mic telemetry."""
 
     student_id: str
     student_name: str
@@ -42,6 +48,12 @@ class StudentProfile:
     embeddings_count: int = 0
     speech_duration_s: float = 0.0
     enrolled: bool = False
+    noise_floor_dbfs: float = DEFAULT_STUDENT_NOISE_FLOOR_DBFS
+    last_enroll_rms_dbfs: Optional[float] = None
+    live_mic_rms_dbfs: Optional[float] = None
+    live_mic_updated_at: float = 0.0
+    recent_peak_rms_dbfs: Optional[float] = None
+    recent_peak_updated_at: float = 0.0
 
 
 @dataclass
@@ -59,6 +71,129 @@ class DefenseSession:
     _lock: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False
     )
+    _ws_alert_listeners: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def register_ws_listener(
+        self,
+        listener_id: str,
+        callback: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        """Register an active WebSocket JSON sender for session-wide alerts (e.g. Phase 0 bleed)."""
+        with self._lock:
+            self._ws_alert_listeners[listener_id] = callback
+
+    def unregister_ws_listener(self, listener_id: str) -> None:
+        with self._lock:
+            self._ws_alert_listeners.pop(listener_id, None)
+
+    def snapshot_ws_listeners(self) -> list[Callable[[dict[str, Any]], Awaitable[None]]]:
+        with self._lock:
+            return list(self._ws_alert_listeners.values())
+
+    def record_mic_level(
+        self,
+        student_id: str,
+        rms_dbfs: float,
+        *,
+        now: Optional[float] = None,
+        noise_floor_dbfs: Optional[float] = None,
+        adapt_noise_floor: bool = True,
+    ) -> float:
+        """Record a student's live 1.5s mic RMS level for Cross-Mic Sync & Phase 0 Active Bleed."""
+        ts = time.monotonic() if now is None else float(now)
+        clean_rms = float(rms_dbfs) if math.isfinite(rms_dbfs) else DEFAULT_STUDENT_NOISE_FLOOR_DBFS
+        with self._lock:
+            profile = self.students.get(student_id)
+            if profile is None:
+                raise StudentNotFoundError(
+                    f"Student {student_id!r} not found in session {self.session_id!r}."
+                )
+            profile.live_mic_rms_dbfs = clean_rms
+            profile.live_mic_updated_at = ts
+
+            if (
+                profile.recent_peak_rms_dbfs is None
+                or (ts - profile.recent_peak_updated_at) > PHASE0_BLEED_LOOKBACK_SECONDS
+                or clean_rms >= profile.recent_peak_rms_dbfs
+            ):
+                profile.recent_peak_rms_dbfs = clean_rms
+                profile.recent_peak_updated_at = ts
+
+            if noise_floor_dbfs is not None and math.isfinite(noise_floor_dbfs):
+                profile.noise_floor_dbfs = max(-75.0, min(-20.0, float(noise_floor_dbfs)))
+            elif adapt_noise_floor and -75.0 <= clean_rms <= (profile.noise_floor_dbfs + 2.5):
+                # Slow quiet-room tracking without drifting up during active speech
+                updated_nf = 0.85 * profile.noise_floor_dbfs + 0.15 * clean_rms
+                profile.noise_floor_dbfs = max(-75.0, min(-25.0, float(updated_nf)))
+
+            return profile.noise_floor_dbfs
+
+    def get_student_noise_floor(self, student_id: str) -> float:
+        with self._lock:
+            profile = self.students.get(student_id)
+            if profile is None:
+                return DEFAULT_STUDENT_NOISE_FLOOR_DBFS
+            return float(profile.noise_floor_dbfs)
+
+    def snapshot_peer_mic_levels(
+        self,
+        owner_student_id: str,
+        *,
+        now: Optional[float] = None,
+        stale_after_s: float = PEER_MIC_SYNC_STALE_SECONDS,
+    ) -> dict[str, tuple[float, float]]:
+        """Return ``{peer_id: (effective_rms_dbfs, noise_floor_dbfs)}`` for Cross-Mic Sync."""
+        ts = time.monotonic() if now is None else float(now)
+        peers: dict[str, tuple[float, float]] = {}
+        with self._lock:
+            for sid, profile in self.students.items():
+                if sid == owner_student_id:
+                    continue
+                nf = float(profile.noise_floor_dbfs)
+                if (
+                    profile.live_mic_rms_dbfs is not None
+                    and (ts - profile.live_mic_updated_at) <= stale_after_s
+                ):
+                    eff_rms = float(profile.live_mic_rms_dbfs)
+                else:
+                    eff_rms = nf
+                peers[sid] = (eff_rms, nf)
+        return peers
+
+    def snapshot_phase0_mic_levels(
+        self,
+        speaking_student_id: str,
+        speaking_rms_dbfs: float,
+        *,
+        now: Optional[float] = None,
+        lookback_s: float = PHASE0_BLEED_LOOKBACK_SECONDS,
+        explicit_peer_rms: Optional[Mapping[str, float]] = None,
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """Return ``(mic_rms_db_by_student, noise_floor_db_by_student)`` for Phase 0 bleed test."""
+        ts = time.monotonic() if now is None else float(now)
+        explicit = dict(explicit_peer_rms or {})
+        rms_map: dict[str, float] = {speaking_student_id: float(speaking_rms_dbfs)}
+        nf_map: dict[str, float] = {}
+        with self._lock:
+            for sid, profile in self.students.items():
+                nf_map[sid] = float(profile.noise_floor_dbfs)
+                if sid == speaking_student_id:
+                    continue
+                if sid in explicit and math.isfinite(float(explicit[sid])):
+                    rms_map[sid] = float(explicit[sid])
+                elif (
+                    profile.recent_peak_rms_dbfs is not None
+                    and (ts - profile.recent_peak_updated_at) <= lookback_s
+                ):
+                    rms_map[sid] = float(profile.recent_peak_rms_dbfs)
+                elif (
+                    profile.live_mic_rms_dbfs is not None
+                    and (ts - profile.live_mic_updated_at) <= lookback_s
+                ):
+                    rms_map[sid] = float(profile.live_mic_rms_dbfs)
+        return rms_map, nf_map
 
     def enrolled_centroids(self) -> dict[str, np.ndarray]:
         """Return a copy of all enrolled student centroids keyed by ``student_id``."""
@@ -278,6 +413,9 @@ class SessionStore:
         embeddings_count: int,
         speech_duration_s: float,
         exemplars: Optional[Sequence[np.ndarray]] = None,
+        *,
+        noise_floor_dbfs: Optional[float] = None,
+        raw_rms_dbfs: Optional[float] = None,
     ) -> StudentProfile:
         """Persist enrollment centroid, optional exemplars, and quality stats for a student."""
         copied = np.asarray(centroid, dtype=np.float32).copy()
@@ -299,6 +437,10 @@ class SessionStore:
                 profile.session_exemplars = []
                 profile.embeddings_count = int(embeddings_count)
                 profile.speech_duration_s = float(speech_duration_s)
+                if noise_floor_dbfs is not None and math.isfinite(noise_floor_dbfs):
+                    profile.noise_floor_dbfs = max(-75.0, min(-20.0, float(noise_floor_dbfs)))
+                if raw_rms_dbfs is not None and math.isfinite(raw_rms_dbfs):
+                    profile.last_enroll_rms_dbfs = float(raw_rms_dbfs)
                 profile.enrolled = True
                 return profile
 
@@ -310,6 +452,9 @@ class SessionStore:
         embeddings_count: int,
         speech_duration_s: float,
         exemplars: Optional[Sequence[np.ndarray]] = None,
+        *,
+        noise_floor_dbfs: Optional[float] = None,
+        raw_rms_dbfs: Optional[float] = None,
     ) -> StudentProfile:
         """Incrementally append enrollment exemplars and recompute the combined centroid."""
         with self._lock:
@@ -328,6 +473,8 @@ class SessionStore:
                         embeddings_count,
                         speech_duration_s,
                         exemplars=exemplars,
+                        noise_floor_dbfs=noise_floor_dbfs,
+                        raw_rms_dbfs=raw_rms_dbfs,
                     )
                 existing_list = (
                     [np.asarray(e, dtype=np.float32).copy() for e in profile.exemplars]
@@ -348,6 +495,10 @@ class SessionStore:
                     profile.centroid = l2_normalize(np.mean(np.stack(merged, axis=0), axis=0))
                 profile.embeddings_count = int(profile.embeddings_count) + int(embeddings_count)
                 profile.speech_duration_s = float(profile.speech_duration_s) + float(speech_duration_s)
+                if noise_floor_dbfs is not None and math.isfinite(noise_floor_dbfs):
+                    profile.noise_floor_dbfs = max(-75.0, min(-20.0, float(noise_floor_dbfs)))
+                if raw_rms_dbfs is not None and math.isfinite(raw_rms_dbfs):
+                    profile.last_enroll_rms_dbfs = float(raw_rms_dbfs)
                 profile.enrolled = True
                 return profile
 

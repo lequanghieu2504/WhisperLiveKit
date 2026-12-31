@@ -79,6 +79,7 @@ async def lifespan(app: FastAPI):
     validate_event_log_path(getattr(app.state.config, "event_log", None))
     app.state.transcription_engine = TranscriptionEngine(config=app.state.config)
     if getattr(app.state.config, "pace", False):
+        from whisperlivekit.pace.mic_integrity_guard import MicIntegrityGuard
         from whisperlivekit.pace.turn_refiner import TurnRefiner
         from whisperlivekit.pace.voiceprint import WeSpeakerOnnxEmbedder
 
@@ -92,6 +93,12 @@ async def lifespan(app: FastAPI):
                 transcription_engine=app.state.transcription_engine,
                 embedder=app.state.pace_embedder,
             )
+        if getattr(app.state, "pace_mic_guard", None) is None:
+            try:
+                app.state.pace_mic_guard = MicIntegrityGuard()
+            except Exception as exc:
+                logger.warning("PACE MicIntegrityGuard lazy fallback on startup: %s", exc)
+                app.state.pace_mic_guard = MicIntegrityGuard(lazy=True)
     wyoming = None
     if getattr(app.state.config, "wyoming_uri", None):
         from whisperlivekit.wyoming_server import WyomingServer

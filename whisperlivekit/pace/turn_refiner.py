@@ -982,6 +982,7 @@ class TurnRefiner:
                 silent_students=silent_students,
                 overlap_duration_s=0.0,
                 external_noise_segments=[],
+                mic_integrity_alerts=turn_state.snapshot_mic_integrity_alerts(),
                 pass2_latency_ms=pass2_ms,
             )
             signature = sign_turn_final(payload, secret=secret, dev_no_auth=dev_no_auth)
@@ -1097,6 +1098,7 @@ class TurnRefiner:
             silent_students=silent_students,
             overlap_duration_s=fusion_result.overlap_duration_s,
             external_noise_segments=fusion_result.external_noise_segments,
+            mic_integrity_alerts=turn_state.snapshot_mic_integrity_alerts(),
             pass2_latency_ms=pass2_ms,
         )
         signature = sign_turn_final(payload, secret=secret, dev_no_auth=dev_no_auth)

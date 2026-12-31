@@ -143,7 +143,12 @@ class WeSpeakerOnnxEmbedder:
         if candidate.is_file():
             return str(candidate)
         if candidate.is_dir():
-            for rel in ("onnx/model.onnx", "model.onnx", "voxceleb_resnet34_LM.onnx"):
+            for rel in (
+                "onnx/model.onnx",
+                "model.onnx",
+                "voxceleb_resnet293_LM.onnx",
+                "voxceleb_resnet34_LM.onnx",
+            ):
                 p = candidate / rel
                 if p.is_file():
                     return str(p)
@@ -154,7 +159,12 @@ class WeSpeakerOnnxEmbedder:
 
         from huggingface_hub import HfApi, hf_hub_download
 
-        for filename in ("onnx/model.onnx", "voxceleb_resnet34_LM.onnx", "model.onnx"):
+        for filename in (
+            "onnx/model.onnx",
+            "voxceleb_resnet293_LM.onnx",
+            "voxceleb_resnet34_LM.onnx",
+            "model.onnx",
+        ):
             try:
                 return hf_hub_download(repo_id=self.model_id_or_path, filename=filename)
             except Exception:
