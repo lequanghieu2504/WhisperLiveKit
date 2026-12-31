@@ -1047,6 +1047,58 @@
     .log-line.warn { color: rgb(var(--warn)); }
     .log-line.danger { color: rgb(var(--danger)); }
 
+    /* ---------- Mic Integrity Guard Bar ---------- */
+    .guard-panel {
+      margin-bottom: 14px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      border: 1px solid rgb(var(--ov) / 0.10);
+      background: rgb(var(--base-3) / 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .guard-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .guard-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .guard-alerts {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 150px;
+      overflow-y: auto;
+    }
+
+    .guard-alert-item {
+      padding: 8px 11px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      border: 1px solid rgb(var(--warn) / 0.30);
+      background: rgb(var(--warn) / 0.10);
+    }
+
+    .guard-alert-item.danger {
+      border-color: rgb(var(--danger) / 0.35);
+      background: rgb(var(--danger) / 0.10);
+    }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation-duration: 0.01ms !important;
@@ -1138,6 +1190,29 @@
           <button id="stageNoticeClose" class="notice-close" type="button" aria-label="Đóng thông báo">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
+        </div>
+
+        <!-- Mic Integrity Guard (1 Student / 1 Machine + Continuous Monitoring) -->
+        <div class="guard-panel" aria-label="Giám sát độ sạch micro theo thời gian thực">
+          <div class="guard-row">
+            <div>
+              <div class="eyebrow">Mic Integrity Guard · Realtime ONNX</div>
+              <div style="font-size:12.5px; color:rgb(var(--muted)); margin-top:2px;">
+                Chọn chủ máy này để bật giám sát giọng lạ &amp; ngồi quá gần xuyên suốt buổi thi (mở 2 tab/máy chung session để test đa mic).
+              </div>
+            </div>
+            <div class="guard-controls">
+              <select id="ownerStudentSelect" class="select" aria-label="Chọn sinh viên chủ máy này" style="min-width:190px; padding:6px 10px; font-size:12.5px;">
+                <option value="">1 mic chung (tắt MicGuard)</option>
+              </select>
+              <button id="btnGuardMonitor" class="btn btn-sm" type="button" disabled title="Chọn sinh viên chủ máy để bật giám sát liên tục">
+                <span id="guardMonitorDot" class="dot" aria-hidden="true"></span>
+                <span id="guardMonitorLabel">Bật giám sát 24/7</span>
+              </button>
+              <button id="btnClearAlerts" class="btn btn-sm btn-ghost" type="button" style="display:none;">Xóa cảnh báo</button>
+            </div>
+          </div>
+          <div id="guardAlertsFeed" class="guard-alerts" style="display:none;"></div>
         </div>
 
         <div class="question-row">
@@ -1348,6 +1423,12 @@
       ],
       enrollRec: null,
       ws: null,
+      wsBoundStudentId: "",
+      ownerStudentId: "",
+      guardMonitoring: false,
+      guardResumeAfterBusy: false,
+      guardMic: null,
+      micAlerts: [],
       phase: "idle", // idle | connecting | recording | finalizing
       turnId: null,
       turnMic: null,
@@ -1499,11 +1580,14 @@
       return $("sharedSecret").value.trim();
     }
 
-    function toWsUrl(httpUrl, path, token) {
+    function toWsUrl(httpUrl, path, token, studentId = "") {
       const u = new URL(httpUrl);
       u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
       u.pathname = path;
-      u.search = token ? `token=${encodeURIComponent(token)}` : "";
+      const qp = new URLSearchParams();
+      if (token) qp.set("token", token);
+      if (studentId) qp.set("student_id", studentId);
+      u.search = qp.toString();
       return u.toString();
     }
 
@@ -1667,6 +1751,7 @@
               const isCuda = (st.embedder_providers || []).some((p) => String(p).includes("CUDA"));
               const parts = ["Server OK", seg];
               if (embShort) parts.push(embShort);
+              if (st.mic_integrity_loaded) parts.push("Guard ON");
               if (st.embedder_providers && st.embedder_providers.length) parts.push(isCuda ? "CUDA" : "CPU");
               label = parts.join(" · ");
               if (seg === "silero" && st.segmenter_fallback_reason) {
@@ -1854,7 +1939,14 @@
     }
 
     async function resetSession() {
+      await stopGuardMonitor(false);
       await cancelTurn();
+      if (state.ws) {
+        try { state.ws.close(); } catch (_) {}
+        state.ws = null;
+      }
+      state.micAlerts = [];
+      renderGuardAlerts();
       if (state.enrollRec) {
         const r = state.enrollRec;
         state.enrollRec = null;
@@ -1958,6 +2050,9 @@
         if (s.info?.similar_pairs?.length) {
           notes.push(`Giọng gần: ${s.info.similar_pairs.map((p) => `${p.student_id_b} (${Number(p.similarity).toFixed(2)})`).join(", ")}`);
         }
+        if (s.info?.bleed_warnings?.length) {
+          notes.push(`Lọt mic Pha 0: ${s.info.bleed_warnings.map((b) => `${b.affected_mic_student} (+${b.bleed_snr_db}dB)`).join(", ")}`);
+        }
         const noteHtml = notes.length ? `<div class="speaker-note">${escapeHtml(notes.join(" · "))}</div>` : "";
 
         row.innerHTML = `
@@ -2006,10 +2101,159 @@
 
         list.appendChild(row);
       });
+      syncOwnerStudentDropdown();
+    }
+
+    function syncOwnerStudentDropdown() {
+      const sel = $("ownerStudentSelect");
+      if (!sel) return;
+      const prev = state.ownerStudentId || "";
+      const validIds = new Set(state.students.map((s) => s.student_id));
+      const nextVal = validIds.has(prev) ? prev : "";
+      state.ownerStudentId = nextVal;
+
+      sel.innerHTML = `<option value="">1 mic chung (tắt MicGuard)</option>` + state.students.map((s) => {
+        const tag = s.enrolled ? "✓" : "chưa thu";
+        const selected = s.student_id === nextVal ? " selected" : "";
+        return `<option value="${escapeHtml(s.student_id)}"${selected}>Máy của: ${escapeHtml(s.student_name)} (${escapeHtml(s.student_id)} · ${tag})</option>`;
+      }).join("");
+      sel.disabled = state.phase !== "idle" || Boolean(state.enrollRec);
+      updateGuardMonitorButton();
+    }
+
+    function updateGuardMonitorButton() {
+      const btn = $("btnGuardMonitor");
+      const dot = $("guardMonitorDot");
+      const lbl = $("guardMonitorLabel");
+      if (!btn || !dot || !lbl) return;
+      btn.disabled = !state.ownerStudentId || state.phase !== "idle" || Boolean(state.enrollRec);
+      if (state.guardMonitoring) {
+        dot.className = "dot ok";
+        lbl.textContent = "Đang giám sát 24/7";
+      } else {
+        dot.className = "dot";
+        lbl.textContent = "Bật giám sát 24/7";
+      }
+    }
+
+    function renderGuardAlerts() {
+      const feed = $("guardAlertsFeed");
+      const clearBtn = $("btnClearAlerts");
+      if (!feed || !clearBtn) return;
+      if (!state.micAlerts.length) {
+        feed.style.display = "none";
+        clearBtn.style.display = "none";
+        feed.innerHTML = "";
+        return;
+      }
+      feed.style.display = "flex";
+      clearBtn.style.display = "inline-flex";
+      feed.innerHTML = state.micAlerts.slice().reverse().map((a) => {
+        const isDanger = String(a.alert_type || "").includes("UNKNOWN");
+        const confPct = typeof a.confidence === "number" ? ` · ${Math.round(a.confidence * 100)}%` : "";
+        const who = a.student_name || a.student_id || "—";
+        const badge = a.alert_type || a.label || "ALERT";
+        return `
+          <div class="guard-alert-item${isDanger ? " danger" : ""}">
+            <div>
+              <strong>[${escapeHtml(badge)}] ${escapeHtml(who)}${confPct}</strong>
+              <div style="margin-top:2px;">${escapeHtml(a.message || "")}</div>
+            </div>
+            <span class="font-mono" style="font-size:11px; color:rgb(var(--muted)); white-space:nowrap;">${escapeHtml(a.timeLabel || "")}</span>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function pushMicIntegrityAlert(msg) {
+      const timeLabel = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+      state.micAlerts.push({ ...msg, timeLabel });
+      if (state.micAlerts.length > 30) state.micAlerts.shift();
+      renderGuardAlerts();
+      const isDanger = String(msg.alert_type || "").includes("UNKNOWN");
+      showNotice("stage", `[${msg.alert_type}] ${msg.student_name || msg.student_id}: ${msg.message}`, isDanger ? "danger" : "warn");
+      log(`MicGuard [${msg.alert_type}] (${msg.student_id}, conf=${msg.confidence}): ${msg.message}`, isDanger ? "danger" : "warn");
+    }
+
+    async function startGuardMonitor() {
+      if (!state.ownerStudentId || state.guardMonitoring || state.phase !== "idle" || state.enrollRec) return;
+      let ctx = null;
+      try {
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        ctx.resume().catch(() => {});
+        await ensureSession();
+        const ws = await ensureWsConnected();
+        const stream = await acquireMicStream();
+        if (!ctx || ctx.state === "closed") {
+          ctx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (ctx.state === "suspended") await ctx.resume();
+
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const sink = ctx.createGain();
+        sink.gain.value = 0;
+        const gmic = { stream, ctx, src, proc, sink, pending: new Float32Array(0), pcmCount: 0 };
+
+        proc.onaudioprocess = (ev) => {
+          if (!state.guardMonitoring || state.phase !== "idle" || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+          const mono = ev.inputBuffer.getChannelData(0);
+          const ds = resampleTo16k(mono, ctx.sampleRate);
+          pushWaveLevel(computeRms(ds));
+          const merged = new Float32Array(gmic.pending.length + ds.length);
+          merged.set(gmic.pending, 0);
+          merged.set(ds, gmic.pending.length);
+          let off = 0;
+          while (off + CHUNK_SAMPLES <= merged.length) {
+            state.ws.send(floatToS16leBytes(merged.subarray(off, off + CHUNK_SAMPLES)));
+            gmic.pcmCount += 1;
+            off += CHUNK_SAMPLES;
+          }
+          gmic.pending = merged.slice(off);
+        };
+
+        src.connect(proc);
+        proc.connect(sink);
+        sink.connect(ctx.destination);
+
+        state.guardMic = gmic;
+        state.guardMonitoring = true;
+        $("recDot").className = "rec-dot live";
+        $("recStatusText").textContent = `Đang giám sát mic 24/7 (${state.ownerStudentId})`;
+        updateGuardMonitorButton();
+        log(`Đã bật giám sát Mic 24/7 cho ${state.ownerStudentId}.`, "ok");
+      } catch (err) {
+        try { if (ctx && ctx.state !== "closed") await ctx.close(); } catch (_) {}
+        state.guardMonitoring = false;
+        updateGuardMonitorButton();
+        showNotice("stage", `Không bật được giám sát mic: ${err.message}`, "danger");
+      }
+    }
+
+    async function stopGuardMonitor(rememberResume = false) {
+      const wasActive = state.guardMonitoring;
+      state.guardMonitoring = false;
+      state.guardResumeAfterBusy = Boolean(rememberResume && wasActive);
+      const gmic = state.guardMic;
+      state.guardMic = null;
+      if (gmic) await releaseMic(gmic);
+      if (state.phase === "idle" && !state.enrollRec) {
+        $("recDot").className = "rec-dot";
+        $("recStatusText").textContent = "Sẵn sàng ghi âm";
+        state.waveLevels.fill(0);
+        drawWaveform();
+      }
+      updateGuardMonitorButton();
+      if (wasActive && !rememberResume) {
+        log("Đã tắt giám sát Mic 24/7.");
+      }
     }
 
     async function startEnrollRecording(studentId, appendMode = false) {
       hideNotice("speaker");
+      if (state.guardMonitoring) {
+        await stopGuardMonitor(true);
+      }
       let ctx = null;
       try {
         ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -2108,6 +2352,10 @@
           if (data.similar_pairs?.length) {
             showNotice("speaker", "Có hai giọng khá gần nhau — vẫn test được, nhưng nếu nói ngắn hãy giữ khoảng cách rõ hơn.", "warn");
           }
+          if (data.bleed_warnings?.length) {
+            const msg = data.bleed_warnings.map((b) => b.message).join(" ");
+            showNotice("speaker", msg, "warn");
+          }
         }
       } catch (err) {
         showNotice("speaker", `Lỗi tải giọng mẫu: ${err.message}`, "danger");
@@ -2117,6 +2365,10 @@
         state.waveLevels.fill(0);
         drawWaveform();
         renderSpeakers();
+        if (state.guardResumeAfterBusy) {
+          state.guardResumeAfterBusy = false;
+          startGuardMonitor().catch(() => {});
+        }
       }
     }
 
@@ -2189,9 +2441,14 @@
     }
 
     async function ensureWsConnected() {
-      if (state.ws && state.ws.readyState === WebSocket.OPEN) return state.ws;
+      const desiredOwner = state.ownerStudentId || "";
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        if (state.wsBoundStudentId === desiredOwner) return state.ws;
+        try { state.ws.close(); } catch (_) {}
+        state.ws = null;
+      }
       const token = await issueJwtIfNeeded("pace:session", state.sessionId);
-      const wsUrl = toWsUrl(baseUrl(), `/api/v1/pace/sessions/${encodeURIComponent(state.sessionId)}/ws`, token);
+      const wsUrl = toWsUrl(baseUrl(), `/api/v1/pace/sessions/${encodeURIComponent(state.sessionId)}/ws`, token, desiredOwner);
       const ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
 
@@ -2210,11 +2467,17 @@
           const pct = typeof msg.confidence === "number" ? `${Math.round(msg.confidence * 100)}%` : "";
           $("liveSpeakerLabel").textContent = pct ? `Đang nghe: ${spk} · ${pct}` : `Đang nghe: ${spk}`;
           $("liveCaption").innerHTML = `${escapeHtml(msg.text || "")} <span class="caption-unstable">${escapeHtml(msg.unstable_text || "")}</span>`;
+        } else if (msg.type === "mic_integrity_alert") {
+          pushMicIntegrityAlert(msg);
         } else if (msg.type === "turn_final") {
           setPhase("idle");
           state.waveLevels.fill(0);
           drawWaveform();
           await renderTurnFinal(msg);
+          if (state.guardResumeAfterBusy) {
+            state.guardResumeAfterBusy = false;
+            startGuardMonitor().catch(() => {});
+          }
         } else if (msg.type === "heartbeat" || msg.type === "pong") {
           // Keepalive frame over Cloudflare Quick Tunnel
         } else if (msg.type === "finalizing_progress") {
@@ -2239,12 +2502,17 @@
       };
 
       state.ws = ws;
+      state.wsBoundStudentId = desiredOwner;
+      log(`Đã mở WebSocket${desiredOwner ? ` (student_id=${desiredOwner})` : " (1 mic chung)"}.`, "ok");
       return ws;
     }
 
     async function startTurn() {
       hideNotice("stage");
       if (state.enrollRec) return;
+      if (state.guardMonitoring) {
+        await stopGuardMonitor(true);
+      }
       setPhase("connecting");
 
       let ctx = null;
@@ -2272,6 +2540,7 @@
         ws.send(JSON.stringify({
           type: "start_turn",
           turn_id: turnId,
+          student_id: state.ownerStudentId || null,
           question: $("questionInput").value.trim(),
           extra_context: $("extraContext").value.trim(),
           language: $("language").value,
@@ -2378,6 +2647,10 @@
       state.waveLevels.fill(0);
       drawWaveform();
       setPhase("idle");
+      if (state.guardResumeAfterBusy) {
+        state.guardResumeAfterBusy = false;
+        startGuardMonitor().catch(() => {});
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -2401,14 +2674,18 @@
       const sigRes = await verifyTurnFinalSignature(turnFinal);
       const sigTag = $("sigTag");
       const noiseCount = (turnFinal.payload?.external_noise_segments || []).length;
+      const guardCount = (turnFinal.payload?.mic_integrity_alerts || []).length;
+      const extraBadges = [];
+      if (noiseCount > 0) extraBadges.push(`Đã lọc ${noiseCount} đoạn ồn`);
+      if (guardCount > 0) extraBadges.push(`${guardCount} cảnh báo MicGuard`);
       if (sigRes.show) {
         sigTag.style.display = "inline-flex";
         sigTag.className = `tag ${sigRes.cls}`;
-        sigTag.textContent = noiseCount > 0 ? `${sigRes.label} · Đã lọc ${noiseCount} đoạn ồn` : sigRes.label;
-      } else if (noiseCount > 0) {
+        sigTag.textContent = extraBadges.length ? `${sigRes.label} · ${extraBadges.join(" · ")}` : sigRes.label;
+      } else if (extraBadges.length) {
         sigTag.style.display = "inline-flex";
         sigTag.className = "tag";
-        sigTag.textContent = `Đã lọc ${noiseCount} đoạn ồn ngoài phòng`;
+        sigTag.textContent = extraBadges.join(" · ");
       } else {
         sigTag.style.display = "none";
       }
@@ -2546,6 +2823,29 @@
 
     $("speakerNoticeClose").addEventListener("click", () => hideNotice("speaker"));
     $("stageNoticeClose").addEventListener("click", () => hideNotice("stage"));
+
+    $("ownerStudentSelect").addEventListener("change", async (e) => {
+      const nextSid = e.target.value || "";
+      if (state.guardMonitoring) {
+        await stopGuardMonitor(false);
+      }
+      state.ownerStudentId = nextSid;
+      if (state.ws) {
+        try { state.ws.close(); } catch (_) {}
+        state.ws = null;
+      }
+      updateGuardMonitorButton();
+    });
+
+    $("btnGuardMonitor").addEventListener("click", async () => {
+      if (state.guardMonitoring) await stopGuardMonitor(false);
+      else await startGuardMonitor();
+    });
+
+    $("btnClearAlerts").addEventListener("click", () => {
+      state.micAlerts = [];
+      renderGuardAlerts();
+    });
 
     $("btnMicCheck").addEventListener("click", runMicCheck);
     $("btnAddSpeaker").addEventListener("click", () => {

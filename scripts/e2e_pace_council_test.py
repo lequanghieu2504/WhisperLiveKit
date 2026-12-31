@@ -1242,6 +1242,72 @@ async def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             record("ws_turn_exception", False, f"{type(exc).__name__}: {exc}", "Stage 4: WS 2-Pass")
 
         # ------------------------------------------------------------------
+        # Stage 5b: Mic Integrity Guard (Status + Phase 0 Bleed + Student WS)
+        # ------------------------------------------------------------------
+        try:
+            r_status = await client.get("/api/v1/pace/status")
+            if r_status.status_code == 200:
+                st_body = r_status.json()
+                guard_ok = bool(st_body.get("mic_integrity_loaded"))
+                emb_repo = st_body.get("mic_integrity_embedding_repo")
+                record(
+                    "mic_integrity_status_loaded",
+                    guard_ok,
+                    f"loaded={guard_ok}, repo={emb_repo}",
+                    "Stage 5b: MicGuard",
+                )
+            else:
+                record("mic_integrity_status_loaded", False, f"HTTP {r_status.status_code}", "Stage 5b: MicGuard")
+
+            # Verify Phase 0 Active Bleed detection on /enroll when a peer mic reports high bleed RMS
+            sids = list(scenario.enrollment_audio.keys())
+            if len(sids) >= 2:
+                sp_a, sp_b = sids[0], sids[1]
+                r_bleed = await client.post(
+                    f"/api/v1/pace/sessions/{session_id}/enroll",
+                    data={
+                        "student_id": sp_a,
+                        "append": "true",
+                        "peer_mic_rms_db": json.dumps({sp_b: -26.0}),
+                    },
+                    files={"file": (f"{sp_a}_bleed.wav", _encode_wav_bytes(scenario.enrollment_audio[sp_a]), "audio/wav")},
+                    headers=_auth_header(jwt_tok),
+                )
+                bleed_list = r_bleed.json().get("bleed_warnings", []) if r_bleed.status_code == 200 else []
+                record(
+                    "mic_integrity_phase0_bleed_warning",
+                    r_bleed.status_code == 200 and any(w.get("affected_mic_student") == sp_b for w in bleed_list),
+                    f"HTTP {r_bleed.status_code}, warnings={len(bleed_list)}",
+                    "Stage 5b: MicGuard",
+                )
+
+                # Verify continuous per-student WebSocket (?student_id=...) accepts pre-turn PCM without no_active_turn error
+                guard_ws_query = {"student_id": sp_a}
+                if compact_tok:
+                    guard_ws_query["token"] = compact_tok
+                guard_ws_url = _http_to_ws_url(base_url, f"/api/v1/pace/sessions/{session_id}/ws", guard_ws_query)
+                guard_ws_errors: list[dict[str, Any]] = []
+                async with websockets.connect(guard_ws_url, open_timeout=15) as gws:
+                    clip = scenario.enrollment_audio[sp_a][: int(1.6 * SAMPLE_RATE)]
+                    await gws.send(_float_to_s16le_bytes(clip))
+                    try:
+                        raw_g = await asyncio.wait_for(gws.recv(), timeout=0.6)
+                        if isinstance(raw_g, str):
+                            gmsg = json.loads(raw_g)
+                            if gmsg.get("type") == "error":
+                                guard_ws_errors.append(gmsg)
+                    except asyncio.TimeoutError:
+                        pass
+                record(
+                    "mic_integrity_continuous_ws_pre_turn",
+                    len(guard_ws_errors) == 0,
+                    "continuous PCM accepted cleanly" if not guard_ws_errors else f"errors={guard_ws_errors}",
+                    "Stage 5b: MicGuard",
+                )
+        except Exception as exc:
+            record("mic_integrity_e2e_exception", False, f"{type(exc).__name__}: {exc}", "Stage 5b: MicGuard")
+
+        # ------------------------------------------------------------------
         # Stage 6: Optional TTS 24kHz PCM Proxy (--check-tts)
         # ------------------------------------------------------------------
         if args.check_tts:
