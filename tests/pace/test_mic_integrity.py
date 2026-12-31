@@ -27,7 +27,7 @@ from whisperlivekit.pace.mic_integrity_guard import (
     compute_rms_db,
     compute_speech_activity_and_zcr,
 )
-from whisperlivekit.pace.voiceprint import SAMPLE_RATE, FakeSpeakerEmbedder, enroll_student
+from whisperlivekit.pace.voiceprint import SAMPLE_RATE, FakeSpeakerEmbedder
 
 
 def _make_tone(duration_s: float, freq_hz: float = 180.0, amp: float = 0.25) -> np.ndarray:
@@ -148,7 +148,15 @@ def test_mic_guard_debounce_and_real_onnx_if_available():
     assert res_ok.debounced_alert_type == "NONE"
 
 
-def test_phase0_active_bleed_and_ws_continuous_and_in_turn_alerts():
+def test_phase0_active_bleed_and_ws_continuous_and_in_turn_alerts(monkeypatch):
+    import whisperlivekit.pace.voiceprint as vp_mod
+
+    monkeypatch.setattr(
+        vp_mod,
+        "extract_speech_segments",
+        lambda arr, sample_rate=SAMPLE_RATE: [(int(0.3 * SAMPLE_RATE), arr.size)],
+    )
+
     cfg = WhisperLiveKitConfig(
         pace=True,
         pace_shared_secret="mic-secret",
@@ -210,8 +218,9 @@ def test_phase0_active_bleed_and_ws_continuous_and_in_turn_alerts():
     assert denied.value.status_code == 404
 
     # 2. Enroll s1 while s2 reports elevated mic RMS (-28 dBFS over -45 dBFS noise floor -> +17 dB bleed!)
-    sig_s1 = _make_tone(3.6, freq_hz=130.0, amp=0.25)
-    sig_s2 = _make_tone(3.6, freq_hz=250.0, amp=0.25)
+    quiet_pad = _make_tone(0.3, freq_hz=100.0, amp=0.002)
+    sig_s1 = np.concatenate([quiet_pad, _make_tone(3.6, freq_hz=130.0, amp=0.25)])
+    sig_s2 = np.concatenate([quiet_pad, _make_tone(3.6, freq_hz=250.0, amp=0.25)])
     sig_intruder = _make_tone(3.0, freq_hz=410.0, amp=0.25)
 
     r_en1 = client.post(
